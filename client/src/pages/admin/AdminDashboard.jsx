@@ -28,7 +28,8 @@ import {
   getStatusColor,
   getSeverityColor,
   getCategoryLabel,
-  getStatusLabel
+  getStatusLabel,
+  isLegacyRecord
 } from '../../utils/helpers';
 import HotspotRadar from '../../components/HotspotRadar';
 import IncidentHeatmap from '../../components/IncidentHeatmap';
@@ -315,29 +316,43 @@ const AdminDashboard = () => {
                   return (
                     <tr key={incident._id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition">
                       <td className="px-6 py-4 whitespace-nowrap">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
                           <span
-                            className={`inline-flex items-center justify-center w-8 h-8 rounded font-bold text-sm ${
-                              incident.priorityScore >= 80
-                                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800'
-                                : incident.priorityScore >= 60
-                                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800'
-                                : 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800'
+                            className={`inline-flex items-center justify-center min-w-8 h-8 px-1.5 rounded font-bold text-xs ${
+                              incident.priorityScore != null
+                                ? (incident.priorityScore >= 80
+                                    ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800 text-sm'
+                                    : incident.priorityScore >= 60
+                                    ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800 text-sm'
+                                    : 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800 text-sm')
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
                             }`}
                           >
-                            {incident.priorityScore}
+                            {incident.priorityScore != null ? incident.priorityScore : 'Pending'}
                           </span>
+                          {isLegacyRecord(incident) && incident.priorityScore != null && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 whitespace-nowrap" title="Legacy Estimate (Unverified Provenance)">
+                              Legacy
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap font-medium text-slate-900 dark:text-white">
                         {getCategoryLabel(incident.category)}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap">
-                        <span
-                          className={`inline-flex items-center px-2.5 py-0.5 rounded text-xs font-semibold capitalize border ${severityClass}`}
-                        >
-                          {incident.severity}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded text-xs font-semibold capitalize border ${severityClass}`}
+                          >
+                            {incident.severity || 'Not assessed'}
+                          </span>
+                          {isLegacyRecord(incident) && incident.severity && (
+                            <span className="text-[10px] font-semibold px-1 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 whitespace-nowrap" title="Legacy Estimate">
+                              Legacy
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-6 py-4 max-w-xs truncate text-slate-700 dark:text-slate-300">
                         {incident.address}

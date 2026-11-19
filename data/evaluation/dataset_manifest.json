@@ -1,0 +1,78 @@
+{
+  "benchmark_name": "CivicLens Municipal AI Evaluation Benchmark (PCMC)",
+  "benchmark_version": "2.0.0",
+  "created_at": "2026-11-18T13:43:53.537Z",
+  "total_samples": 200,
+  "splits": {
+    "dev": {
+      "count": 100,
+      "percent": 50
+    },
+    "val": {
+      "count": 50,
+      "percent": 25
+    },
+    "test": {
+      "count": 50,
+      "percent": 25
+    }
+  },
+  "modality_distribution": {
+    "image_only": 100,
+    "text_only": 50,
+    "multimodal": 35,
+    "voice_transcript": 15
+  },
+  "language_distribution": {
+    "none": 100,
+    "mr": 59,
+    "hi": 11,
+    "en": 28,
+    "mr-Latn": 2
+  },
+  "macro_category_distribution": {
+    "CAT-ROADS": 48,
+    "CAT-SANI": 45,
+    "CAT-UNKN": 65,
+    "CAT-DRAIN": 10,
+    "CAT-WATR": 10,
+    "CAT-ELEC": 17,
+    "CAT-PUBL": 5
+  },
+  "subcategory_distribution": {
+    "ROAD-POTH": 40,
+    "SANI-OVRF": 7,
+    "SANI-GARB": 34,
+    "UNKN-GENR": 65,
+    "ROAD-SURF": 3,
+    "ROAD-FOOT": 2,
+    "ROAD-MANH": 3,
+    "SANI-DUMP": 2,
+    "SANI-DEAD": 2,
+    "DRAIN-BLCK": 3,
+    "DRAIN-OVRF": 2,
+    "DRAIN-SEWG": 2,
+    "DRAIN-COVR": 3,
+    "WATR-LEAK": 4,
+    "WATR-SCAR": 2,
+    "WATR-CONT": 2,
+    "WATR-PTAP": 2,
+    "ELEC-DARK": 4,
+    "ELEC-WIRE": 11,
+    "ELEC-POLE": 1,
+    "ELEC-SPRK": 1,
+    "PUBL-PROP": 1,
+    "PUBL-TREE": 2,
+    "PUBL-STRU": 1,
+    "PUBL-SIGN": 1
+  },
+  "civic_defects_count": 143,
+  "non_civic_count": 57,
+  "safety_critical_count": 22,
+  "provenance_summary": {
+    "real_dataset_images": 135,
+    "real_citizen_text": 10,
+    "seeded_pcmc_records": 9,
+    "synthetic_fixtures": 46
+  }
+}

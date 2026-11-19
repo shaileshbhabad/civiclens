@@ -23,7 +23,10 @@ import {
   getSeverityColor,
   getUrgencyColor,
   getCategoryLabel,
-  getStatusLabel
+  getStatusLabel,
+  isLegacyRecord,
+  hasPhase2CProvenance,
+  getAssessmentType
 } from '../../utils/helpers';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 
@@ -132,21 +135,15 @@ const AuthorityIncidentDetail = () => {
     );
   }
 
-  const factors = incident.priorityFactors || {
-    severityWeight: 25,
-    locationWeight: 20,
-    frequencyWeight: 15,
-    impactWeight: 10,
-    historyWeight: 5
-  };
+  const factors = incident.priorityFactors || null;
 
-  const factorList = [
-    { label: 'Severity Weight', value: factors.severityWeight || 0, max: 30, color: 'bg-red-600' },
-    { label: 'Location Risk', value: factors.locationWeight || 0, max: 30, color: 'bg-amber-600' },
-    { label: 'Frequency / Velocity', value: factors.frequencyWeight || 0, max: 25, color: 'bg-yellow-600' },
-    { label: 'Citizen Impact', value: factors.impactWeight || 0, max: 15, color: 'bg-blue-600' },
-    { label: 'Historical Recurrence', value: factors.historyWeight || 0, max: 10, color: 'bg-slate-600' }
-  ];
+  const factorList = factors ? [
+    { label: 'Severity Weight', value: factors.severityWeight != null ? factors.severityWeight : 0, max: 30, color: 'bg-red-600' },
+    { label: 'Location Risk', value: factors.locationWeight != null ? factors.locationWeight : 0, max: 30, color: 'bg-amber-600' },
+    { label: 'Frequency / Velocity', value: factors.frequencyWeight != null ? factors.frequencyWeight : 0, max: 25, color: 'bg-yellow-600' },
+    { label: 'Citizen Impact', value: factors.impactWeight != null ? factors.impactWeight : 0, max: 15, color: 'bg-blue-600' },
+    { label: 'Historical Recurrence', value: factors.historyWeight != null ? factors.historyWeight : 0, max: 10, color: 'bg-slate-600' }
+  ] : null;
 
   const primaryExplanation =
     incident.complaints?.[0]?.ai_analysis?.explanation ||
@@ -188,14 +185,30 @@ const AuthorityIncidentDetail = () => {
                   incident.severity
                 )}`}
               >
-                {incident.severity} Severity
+                {incident.severity ? `${incident.severity} Severity` : 'Not assessed'}
+                {(() => {
+                  const assessmentType = getAssessmentType(incident);
+                  if (assessmentType === 'LEGACY_ESTIMATE') {
+                    return <span className="ml-1.5 text-[10px] font-normal lowercase opacity-80">(legacy estimate)</span>;
+                  }
+                  if (assessmentType === 'FIELD_VERIFIED') {
+                    return <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 lowercase">(field-verified)</span>;
+                  }
+                  if (assessmentType === 'AI_SUPPORTED_ESTIMATE') {
+                    return <span className="ml-1.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400 lowercase">(AI estimate)</span>;
+                  }
+                  return null;
+                })()}
               </span>
               <span
                 className={`text-xs font-semibold px-2.5 py-1 rounded border capitalize ${getUrgencyColor(
                   incident.urgency
                 )}`}
               >
-                {incident.urgency?.replace(/_/g, ' ')}
+                {incident.urgency ? incident.urgency.replace(/_/g, ' ') : 'Awaiting assessment'}
+                {isLegacyRecord(incident) && incident.urgency && (
+                  <span className="ml-1.5 text-[10px] font-normal lowercase opacity-80">(legacy estimate)</span>
+                )}
               </span>
             </div>
 
@@ -227,13 +240,20 @@ const AuthorityIncidentDetail = () => {
           {/* Priority Score Display */}
           <div className="shrink-0 flex items-center gap-4 bg-[#091a38] text-white p-4 px-6 rounded-lg border border-slate-700 shadow-sm">
             <div className="text-right">
-              <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
-                Priority Score
+              <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider flex items-center gap-1.5 justify-end">
+                <span>Priority Score</span>
+                {isLegacyRecord(incident) && incident.priorityScore != null && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                    Legacy Estimate
+                  </span>
+                )}
               </div>
-              <div className="text-xs text-blue-300">Dispatch Urgency</div>
+              <div className="text-xs text-blue-300">
+                {isLegacyRecord(incident) && incident.priorityScore != null ? 'Historical Heuristic' : 'Dispatch Urgency'}
+              </div>
             </div>
             <div className="text-4xl font-black tracking-tight text-white border-l border-slate-600 pl-4">
-              {incident.priorityScore}
+              {incident.priorityScore != null ? incident.priorityScore : 'Pending'}
             </div>
           </div>
         </div>
@@ -249,31 +269,54 @@ const AuthorityIncidentDetail = () => {
               <h2 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-[#0f2b5c] dark:text-blue-400" />
                 Priority Factors Analysis
+                {isLegacyRecord(incident) && (
+                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                    Legacy Estimate
+                  </span>
+                )}
               </h2>
-              <span className="text-xs font-semibold text-slate-400 dark:text-slate-500">Total: {incident.priorityScore}/100</span>
+              <span className="text-xs font-semibold text-slate-400 dark:text-slate-500">
+                Total: {incident.priorityScore != null ? `${incident.priorityScore}/100` : 'Pending assessment'}
+                {isLegacyRecord(incident) && incident.priorityScore != null && ' (Legacy)'}
+              </span>
             </div>
 
-            <div className="space-y-4">
-              {factorList.map((factor, idx) => {
-                const percentage = Math.min(Math.round((factor.value / factor.max) * 100), 100);
-                return (
-                  <div key={idx} className="space-y-1.5">
-                    <div className="flex justify-between text-xs font-medium">
-                      <span className="text-slate-700 dark:text-slate-300">{factor.label}</span>
-                      <span className="text-slate-500 dark:text-slate-400 font-mono">
-                        {factor.value} / {factor.max} pts
-                      </span>
+            {isLegacyRecord(incident) && (
+              <div className="mb-4 p-2.5 rounded bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/40 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>
+                  Historical Assessment: Evaluated under legacy heuristic rules prior to Phase 2C Operational Priority Contract v2.3.4 (Unverified Provenance).
+                </span>
+              </div>
+            )}
+
+            {factorList ? (
+              <div className="space-y-4">
+                {factorList.map((factor, idx) => {
+                  const percentage = Math.min(Math.round((factor.value / factor.max) * 100), 100);
+                  return (
+                    <div key={idx} className="space-y-1.5">
+                      <div className="flex justify-between text-xs font-medium">
+                        <span className="text-slate-700 dark:text-slate-300">{factor.label}</span>
+                        <span className="text-slate-500 dark:text-slate-400 font-mono">
+                          {factor.value} / {factor.max} pts
+                        </span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full ${factor.color} rounded-full transition-all duration-500`}
+                          style={{ width: `${percentage}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                      <div
-                        className={`h-full ${factor.color} rounded-full transition-all duration-500`}
-                        style={{ width: `${percentage}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-4 bg-slate-50 dark:bg-slate-800/50 rounded border border-slate-200 dark:border-slate-800 text-center">
+                <p className="text-xs text-slate-500 dark:text-slate-400 italic">Priority factors unavailable</p>
+              </div>
+            )}
           </div>
 
           {/* AI Explanation Card */}

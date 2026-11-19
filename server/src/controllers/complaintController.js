@@ -1,8 +1,10 @@
+import crypto from 'crypto';
 import { Complaint } from '../models/Complaint.js';
 import { Incident } from '../models/Incident.js';
-import { groqService } from '../services/groqService.js';
+import { groqService, CATEGORY_DEPARTMENT_MAP } from '../services/groqService.js';
 import { findDuplicateIncident } from '../services/hotspotService.js';
 import { resolutionVerificationService } from '../services/resolutionVerificationService.js';
+import { duplicateDetectionService } from '../services/duplicates/duplicateDetectionService.js';
 
 // Helper to generate unique tracking ID
 const generateTrackingId = () => {
@@ -16,6 +18,20 @@ const generateTrackingId = () => {
     randomPart += chars.charAt(Math.floor(Math.random() * chars.length));
   }
   return `CL-${year}${month}${day}-${randomPart}`;
+};
+
+/**
+ * Constant-time comparison for citizen reporting secret hash
+ */
+const verifyCitizenSecret = (providedSecret, storedHash) => {
+  if (!providedSecret || typeof providedSecret !== 'string' || !storedHash) return false;
+  try {
+    const computed = crypto.createHash('sha256').update(providedSecret.trim()).digest('hex');
+    if (computed.length !== storedHash.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(computed, 'utf-8'), Buffer.from(storedHash, 'utf-8'));
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -39,15 +55,86 @@ export const createComplaint = async (req, res) => {
       return res.status(400).json({ error: 'Description must be at least 5 characters long.' });
     }
 
-    const trackingId = generateTrackingId();
+    // Input & Payload Validation
+    if (!Array.isArray(coordinates) || coordinates.length < 2 || isNaN(coordinates[0]) || isNaN(coordinates[1])) {
+      return res.status(400).json({ error: 'Valid geographic coordinates [longitude, latitude] are required.' });
+    }
 
     const lng = Number(coordinates[0]);
     const lat = Number(coordinates[1]);
 
+    if (lng < -180 || lng > 180 || lat < -90 || lat > 90) {
+      return res.status(400).json({ error: 'Coordinates are out of physical geographic range [-180 to 180, -90 to 90].' });
+    }
+
+    if (imageUrl && typeof imageUrl === 'string' && imageUrl.startsWith('data:image/')) {
+      const isBase64Valid = /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(imageUrl);
+      if (!isBase64Valid) {
+        return res.status(400).json({ error: 'Invalid image format. Allowed formats: JPEG, PNG, WEBP.' });
+      }
+      // Check maximum payload length (approx 14MB base64 string = ~10MB binary)
+      if (imageUrl.length > 14 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Image size exceeds maximum limit of 10MB.' });
+      }
+    }
+
+    const trackingId = generateTrackingId();
+    const citizenSecret = crypto.randomBytes(16).toString('hex');
+    const citizenSecretHash = crypto.createHash('sha256').update(citizenSecret).digest('hex');
+
     // Multimodal AI Analysis (Real Vision Image Inspection + Spatial Priority)
     const aiResult = await groqService.analyzeReport(description, category, address, imageUrl, [lng, lat]);
 
-    // Check for existing active report with similar defect within 150m locality radius
+    // Phase 2E: Candidate Duplicate Detection (Multi-Factor & Anti-Merge Safeguards)
+    let activeCandidates = [];
+    try {
+      activeCandidates = await Complaint.find({
+        status: { $nin: ['rejected', 'resolved'] }
+      })
+        .sort({ createdAt: -1 })
+        .limit(50);
+    } catch (err) {
+      console.warn('[createComplaint] Failed to query active candidates for duplicate detection:', err.message);
+    }
+
+    const duplicateMatchResult = duplicateDetectionService.findBestCandidateMatch(
+      {
+        coordinates: [lng, lat],
+        subcategoryId: aiResult.subcategoryId || 'UNKN-GENR',
+        canonicalMacroCategory: aiResult.canonicalMacroCategory || 'CAT-UNKN',
+        category: aiResult.category || category,
+        visualFeatures: aiResult.visualFeatures || [],
+        createdAt: new Date()
+      },
+      activeCandidates
+    );
+
+    const duplicateIntelligenceData = duplicateMatchResult.matchFound
+      ? {
+          isCandidateDuplicate: duplicateMatchResult.bestMatch.evaluation.isCandidateDuplicate,
+          matchStatus: duplicateMatchResult.bestMatch.evaluation.matchStatus,
+          candidateMasterId: duplicateMatchResult.bestMatch.existing?._id || null,
+          compositeScore: duplicateMatchResult.bestMatch.evaluation.compositeScore,
+          distanceMeters: duplicateMatchResult.bestMatch.evaluation.distanceMeters,
+          deltaHours: duplicateMatchResult.bestMatch.evaluation.deltaHours,
+          factors: duplicateMatchResult.bestMatch.evaluation.factors
+        }
+      : {
+          isCandidateDuplicate: false,
+          matchStatus: 'DISTINCT_INCIDENT',
+          candidateMasterId: null,
+          compositeScore: null,
+          distanceMeters: null,
+          deltaHours: null,
+          factors: null
+        };
+
+    const isAutoConsolidate = Boolean(
+      duplicateMatchResult.matchFound &&
+      duplicateMatchResult.bestMatch?.evaluation?.autoConsolidationEligible
+    );
+
+    // Check for existing active report with similar defect within 150m locality radius (hotspot index)
     const { incident: matchedIncident, distance } = await findDuplicateIncident(
       [lng, lat],
       aiResult.category || category,
@@ -63,16 +150,104 @@ export const createComplaint = async (req, res) => {
     };
 
     // Create the complaint
-    const isDefect = aiResult.defectDetected !== false && aiResult.category !== 'none';
-    const resolvedCat = (aiResult.category && aiResult.category !== 'none') ? aiResult.category : category;
+    // Note: Automatic rejection based solely on LLM confidence threshold is DISABLED.
+    // Suspected non-civic submissions enter a human clarification/review workflow.
+    const isSuspectedNonCivic =
+      aiResult.imageAnalyzed === true &&
+      (aiResult.defectDetected === false || aiResult.category === 'none');
+
+    // Determine if human municipal review is flagged
+    const reviewFlag = Boolean(
+      isSuspectedNonCivic ||
+      aiResult.reviewFlag ||
+      aiResult.category === 'unknown' ||
+      aiResult.category === 'other' ||
+      aiResult.severity === null ||
+      !aiResult.imageAnalyzed ||
+      aiResult.analysisStatus === 'ANALYSIS_HEURISTIC_FALLBACK' ||
+      aiResult.analysisStatus === 'ANALYSIS_PARTIAL_TEXT_ONLY' ||
+      aiResult.analysisStatus === 'INSUFFICIENT_EVIDENCE' ||
+      aiResult.analysisStatus === 'ANALYSIS_FAILED'
+    );
+
+    const reviewReason = isSuspectedNonCivic
+      ? 'SUSPECTED_NON_CIVIC_SUBMISSION'
+      : (aiResult.reviewReason || (reviewFlag ? 'AI analysis requires municipal field review.' : ''));
+
+    // Category resolution:
+    // Only adopt category if recognized in supported civic taxonomy; otherwise 'other'
+    const supportedCivicCategories = ['pothole', 'garbage', 'drainage', 'streetlight', 'water_leak'];
+    let resolvedCat;
+    if (aiResult.category && supportedCivicCategories.includes(aiResult.category)) {
+      resolvedCat = aiResult.category;
+    } else if (category && supportedCivicCategories.includes(category) && !isSuspectedNonCivic) {
+      resolvedCat = category;
+    } else {
+      resolvedCat = 'other';
+    }
+
+    // Department routing & jurisdiction dispatch safety gate (Safety Gate Requirement 1):
+    // Strictly enforce:
+    // - CONFIRMED: Only proceeds to functional department if jurisdiction & department mapping are verified.
+    // - PROVISIONAL: Must be marked provisional. NEVER triggers automatic functional dispatch -> Central Triage Desk.
+    // - MACRO_AGREEMENT_UNRESOLVED / CONFLICTING / INSUFFICIENT_EVIDENCE / UNSUPPORTED: Central Triage Desk.
+    // - Suspected non-civic: Central Triage Desk.
+    const candidateDepartment = aiResult.candidateDepartment || 'Central Triage Desk';
+    let resolvedDepartment = 'Central Triage Desk';
+    let routingStatus = 'UNVERIFIED_DEFAULT';
+
+    if (isSuspectedNonCivic) {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = 'NON_MUNICIPAL_TRIAGE';
+    } else if (aiResult.decisionState === 'CONFIRMED' && aiResult.isJurisdictionVerified) {
+      resolvedDepartment = aiResult.assignedDepartment || candidateDepartment;
+      routingStatus = 'VERIFIED_MUNICIPAL_DISPATCH';
+    } else if (aiResult.decisionState === 'CONFIRMED' && !aiResult.isJurisdictionVerified) {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = 'UNVERIFIED_JURISDICTION_HOLD';
+    } else if (aiResult.decisionState === 'PROVISIONAL') {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = 'PROVISIONAL_INSPECTION_REQUIRED';
+    } else if (aiResult.decisionState === 'MACRO_AGREEMENT_UNRESOLVED') {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = 'SUB_UNRESOLVED_TRIAGE';
+    } else if (aiResult.decisionState === 'CONFLICTING') {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = 'MODAL_CONFLICT_TRIAGE';
+    } else if (aiResult.decisionState === 'INSUFFICIENT_EVIDENCE') {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = 'INSUFFICIENT_EVIDENCE_HOLD';
+    } else if (aiResult.decisionState === 'UNSUPPORTED_CATEGORY') {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = 'NON_MUNICIPAL_TRIAGE';
+    } else {
+      resolvedDepartment = 'Central Triage Desk';
+      routingStatus = aiResult.routingStatus || 'PROVISIONAL_INSPECTION_REQUIRED';
+    }
+
     const complaint = new Complaint({
       trackingId,
+      citizenSecretHash,
       description: description.trim(),
       imageUrl: imageUrl || getDefaultCategoryImage(resolvedCat),
       category: resolvedCat,
-      severity: aiResult.severity && aiResult.severity !== 'none' ? aiResult.severity : (isDefect ? 'medium' : 'none'),
-      urgency: aiResult.urgency || (isDefect ? 'within_24h' : 'routine'),
-      status: isDefect ? 'submitted' : 'rejected',
+      // Phase 2B Canonical Taxonomy & Multimodal Evidence
+      subcategoryId: aiResult.subcategoryId || 'UNKN-GENR',
+      secondarySubcategories: aiResult.secondarySubcategories || [],
+      decisionState: aiResult.decisionState || 'MANUAL_REVIEW_REQUIRED',
+      rawModelConfidence: aiResult.rawModelConfidence != null ? aiResult.rawModelConfidence : null,
+      calibratedProbability: null, // Strictly null: uncalibrated in Phase 2B
+      candidateDepartment,
+      assignedDepartment: resolvedDepartment,
+      routingStatus,
+      evidence: aiResult.evidence || null,
+      severity: (aiResult.severity && ['critical', 'high', 'medium', 'low'].includes(aiResult.severity))
+        ? aiResult.severity
+        : null,
+      urgency: (aiResult.urgency && ['immediate', 'within_24h', 'within_3d', 'routine'].includes(aiResult.urgency))
+        ? aiResult.urgency
+        : null,
+      status: 'submitted', // Automatic rejection disabled: all submissions enter submitted state
       source,
       location: {
         type: 'Point',
@@ -83,113 +258,142 @@ export const createComplaint = async (req, res) => {
       zone,
       landmark,
       ai_analysis: {
-        category: resolvedCat,
-        severity: aiResult.severity || 'medium',
-        urgency: aiResult.urgency || 'within_24h',
-        confidence: aiResult.confidence || 0.95,
+        category: aiResult.category || resolvedCat,
+        subcategoryId: aiResult.subcategoryId || 'UNKN-GENR',
+        canonicalMacroCategory: aiResult.canonicalMacroCategory || 'CAT-UNKN',
+        decisionState: aiResult.decisionState || 'MANUAL_REVIEW_REQUIRED',
+        severity: aiResult.severity || null,
+        urgency: aiResult.urgency || null,
+        confidence: aiResult.confidence != null ? aiResult.confidence : null,
+        rawModelConfidence: aiResult.rawModelConfidence != null ? aiResult.rawModelConfidence : null,
+        calibratedProbability: null,
+        contradictionDetected: Boolean(aiResult.contradictionDetected),
+        contradictionDetails: aiResult.contradictionDetails || null,
         imageValid: aiResult.imageValid !== false,
-        defectDetected: aiResult.defectDetected !== false,
-        visualFeatures: aiResult.visualFeatures || (isDefect ? ['Civic defect inspection completed'] : ['Surface intact', 'No visible damage']),
-        visualHazardScore: aiResult.visualHazardScore != null ? aiResult.visualHazardScore : (isDefect ? 70 : 0),
-        priorityScore: aiResult.priorityScore != null ? aiResult.priorityScore : (isDefect ? 65 : 0),
-        priorityFactors: aiResult.priorityFactors || {
-          severityWeight: 25,
-          locationWeight: 20,
-          frequencyWeight: 12,
-          impactWeight: 5,
-          historyWeight: 3
-        },
+        defectDetected: !isSuspectedNonCivic,
+        reviewFlag,
+        reviewReason,
+        analysisStatus: aiResult.analysisStatus || (aiResult.imageAnalyzed ? 'ANALYSIS_SUCCESS' : 'ANALYSIS_PARTIAL_TEXT_ONLY'),
+        imageAnalyzed: Boolean(aiResult.imageAnalyzed),
+        visualFeatures: aiResult.visualFeatures || (isSuspectedNonCivic ? ['Surface intact', 'No visible damage'] : ['Civic defect inspection completed']),
+        visualHazardScore: aiResult.visualHazardScore != null ? aiResult.visualHazardScore : null,
+        legacyScoreExplanation: aiResult.legacyScoreExplanation || null,
+        hazardDetected: aiResult.hazardDetected != null ? aiResult.hazardDetected : null,
+        hazardType: aiResult.hazardType || null,
+        hazardEvidence: aiResult.hazardEvidence || [],
+        hazardAssessmentStatus: aiResult.hazardAssessmentStatus || 'UNASSESSED',
+        candidateDepartment,
+        assignedDepartment: resolvedDepartment,
+        routingStatus,
+        isJurisdictionVerified: Boolean(aiResult.isJurisdictionVerified),
+        urgencyContext: aiResult.urgencyContext || null,
+        priorityScore: aiResult.priorityScore != null ? aiResult.priorityScore : null,
+        priorityFactors: aiResult.priorityFactors || null,
+        diagnostic: aiResult.diagnostic || null,
         matchedZone: aiResult.matchedZone || '',
-        modelUsed: aiResult.modelUsed || 'qwen/qwen3.8-27b',
-        explanation: aiResult.explanation || 'Verified issue via GPS coordinates.',
+        modelUsed: aiResult.modelUsed || 'smart_heuristic_engine',
+        explanation: aiResult.explanation || (reviewFlag ? 'Queued for municipal field review.' : 'Verified issue via GPS coordinates.'),
         localModel: aiResult.localModel || null
+      },
+      // Phase 2C Decoupled Hazard Model & Dedicated Safety Indicator
+      hazardModel: aiResult.hazardModel || {
+        hazardCategory: aiResult.subcategoryId || 'UNKN-GENR',
+        hazardDetected: null,
+        hazardSeverity: 'UNASSESSED',
+        hazardEvidenceStatus: 'UNASSESSED',
+        safetyEscalationRequired: null,
+        isSafetyCriticalAcuteHazard: null,
+        isSafetyFloorApplied: false,
+        rationale: null
+      },
+      // Phase 2C Physical Severity
+      physicalSeverity: aiResult.physicalSeverity || null,
+      // Phase 2C Operational Priority
+      operationalPriority: aiResult.operationalPriority || null,
+      // Phase 2D Municipal Routing Metadata
+      routing: aiResult.routing || null,
+      // Phase 2E Duplicate Intelligence
+      duplicateIntelligence: duplicateIntelligenceData,
+      // Phase 2F Resolution Audit
+      resolutionAudit: {
+        autoCloseDeadline: null,
+        citizenConfirmationStatus: 'UNRESOLVED',
+        verificationResult: null,
+        confirmedAt: null
       }
     });
 
-    if (!isDefect) {
-      complaint.status = 'rejected';
-      complaint.rejectionReason = aiResult.explanation || 'Visual AI Inspection: No active civic defect was visually detected in the uploaded photo.';
-      await complaint.save();
-    } else if (matchedIncident) {
-      // If matched existing incident within locality radius, merge this report into it; else create new incident
-      complaint.incidentId = matchedIncident._id;
-      complaint.isMerged = true;
-      complaint.mergeReason = `Consolidated duplicate report within ${distance}m radius of active ${matchedIncident.category} incident.`;
-      complaint.mergedReportsCount = matchedIncident.complaints.length + 1;
-      await complaint.save();
+    await complaint.save();
 
-      matchedIncident.complaints.push(complaint._id);
-      matchedIncident.reportCount = matchedIncident.complaints.length;
+    // Safety & Audit Integrity: PREVENT automatic merging of citizen complaints.
+    // Every complaint remains an independent citizen ticket (isMerged: false, mergedReportsCount: 1)
+    // with its own tracking ID, independent verification, and dispute window.
+    // If a candidate duplicate is detected, link-candidate history is preserved without collapsing tickets.
+    complaint.isMerged = false;
+    complaint.mergeReason = '';
+    complaint.mergedReportsCount = 1;
 
-      // Dynamically recalculate frequency weight based on clustered report volume
-      const count = matchedIncident.reportCount;
-      const freqWeight = count >= 6 ? 25 : count >= 4 ? 20 : count >= 2 ? 16 : 12;
-      const factors = matchedIncident.priorityFactors || {
-        severityWeight: 25,
-        locationWeight: 20,
-        frequencyWeight: 12,
-        impactWeight: 5,
-        historyWeight: 3
-      };
-      factors.frequencyWeight = freqWeight;
-      matchedIncident.priorityFactors = factors;
-      matchedIncident.priorityScore = Math.min(
-        99,
-        Math.max(20, (factors.severityWeight || 25) + (factors.locationWeight || 20) + freqWeight + (factors.impactWeight || 5) + (factors.historyWeight || 3))
-      );
-      matchedIncident.title = `${resolvedCat.toUpperCase()} Cluster (${matchedIncident.reportCount} reports) at ${address.split(',')[0]}`;
-      await matchedIncident.save();
-
-      // Synchronize all reports in cluster so citizens see merged status
-      await Complaint.updateMany(
-        { incidentId: matchedIncident._id },
-        {
-          $set: {
-            isMerged: true,
-            mergedReportsCount: matchedIncident.reportCount,
-            mergeReason: `Consolidated locality cluster with ${matchedIncident.reportCount} citizen reports in this 150m radius.`
-          }
-        }
-      );
-    } else {
-      const newIncident = new Incident({
-        title: `${resolvedCat.toUpperCase()} reported at ${address.split(',')[0]}`,
-        category: resolvedCat,
-        severity: aiResult.severity && aiResult.severity !== 'none' ? aiResult.severity : 'medium',
-        urgency: aiResult.urgency || 'within_24h',
-        priorityScore: aiResult.priorityScore || 65,
-        visualFeatures: aiResult.visualFeatures || [],
-        defectDetected: true,
-        matchedZone: aiResult.matchedZone || '',
-        priorityFactors: aiResult.priorityFactors || {
-          severityWeight: 25,
-          locationWeight: 20,
-          frequencyWeight: 12,
-          impactWeight: 5,
-          historyWeight: 3
-        },
-        location: {
-          type: 'Point',
-          coordinates: [lng, lat]
-        },
-        address,
-        ward,
-        zone,
-        complaints: [complaint._id],
-        reportCount: 1,
-        department: aiResult.department || 'Roads',
-        status: 'open'
+    if (matchedIncident && duplicateIntelligenceData.isCandidateDuplicate) {
+      if (!matchedIncident.linkedComplaints) matchedIncident.linkedComplaints = [];
+      matchedIncident.linkedComplaints.push({
+        complaintId: complaint._id,
+        trackingId: complaint.trackingId,
+        linkedAt: new Date(),
+        isPrimary: false,
+        linkType: duplicateIntelligenceData.matchStatus === 'CONFIRMED_DUPLICATE_CANDIDATE'
+          ? 'CANDIDATE_DUPLICATE'
+          : 'CORRIDOR_NEIGHBOR'
       });
-
-      await newIncident.save();
-      complaint.incidentId = newIncident._id;
-      complaint.mergedReportsCount = 1;
-      await complaint.save();
+      await matchedIncident.save();
     }
+
+    const newIncident = new Incident({
+      title: `${resolvedCat.toUpperCase()} reported at ${address.split(',')[0]}`,
+      category: resolvedCat,
+      severity: (aiResult.severity && ['critical', 'high', 'medium', 'low'].includes(aiResult.severity))
+        ? aiResult.severity
+        : null,
+      urgency: (aiResult.urgency && ['immediate', 'within_24h', 'within_3d', 'routine'].includes(aiResult.urgency))
+        ? aiResult.urgency
+        : null,
+      priorityScore: aiResult.priorityScore != null ? aiResult.priorityScore : null,
+      visualFeatures: aiResult.visualFeatures || [],
+      defectDetected: !isSuspectedNonCivic,
+      matchedZone: aiResult.matchedZone || '',
+      priorityFactors: aiResult.priorityFactors || null,
+      location: {
+        type: 'Point',
+        coordinates: [lng, lat]
+      },
+      address,
+      ward,
+      zone,
+      complaints: [complaint._id],
+      reportCount: 1,
+      department: resolvedDepartment,
+      candidateDepartment,
+      routingStatus,
+      status: 'open',
+      hazardModel: aiResult.hazardModel || null,
+      physicalSeverity: aiResult.physicalSeverity || null,
+      operationalPriority: aiResult.operationalPriority || null,
+      linkedComplaints: [{
+        complaintId: complaint._id,
+        trackingId: complaint.trackingId,
+        linkedAt: new Date(),
+        isPrimary: true,
+        linkType: 'PRIMARY'
+      }]
+    });
+
+    await newIncident.save();
+    complaint.incidentId = newIncident._id;
+    await complaint.save();
 
     return res.status(201).json({
       success: true,
       trackingId,
+      citizenSecret,
       complaint
     });
   } catch (error) {
@@ -222,7 +426,19 @@ export const getComplaintByTrackingId = async (req, res) => {
       return res.status(404).json({ error: `Complaint not found with ID ${trackingId}` });
     }
 
-    return res.json({ success: true, complaint });
+    // Public Privacy Hygiene: Scrub internal administrative recipientId unless caller is authenticated officer
+    const complaintObj = complaint.toObject ? complaint.toObject() : { ...complaint };
+    if (complaintObj.reviewFlags?.notificationTracking?.recipientId) {
+      complaintObj.reviewFlags = {
+        ...complaintObj.reviewFlags,
+        notificationTracking: {
+          ...complaintObj.reviewFlags.notificationTracking,
+          recipientId: '[REDACTED_PUBLIC_VIEW]'
+        }
+      };
+    }
+
+    return res.json({ success: true, complaint: complaintObj });
   } catch (error) {
     console.error('[getComplaintByTrackingId] Error:', error);
     return res.status(500).json({ error: error.message });
@@ -255,10 +471,12 @@ export const getAllComplaints = async (req, res) => {
 
     if (search && search.trim()) {
       const q = search.trim();
+      // ReDoS Defense: Escape regex special characters so user input is treated as literal search
+      const safeQ = q.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
       filter.$or = [
-        { trackingId: { $regex: q, $options: 'i' } },
-        { description: { $regex: q, $options: 'i' } },
-        { address: { $regex: q, $options: 'i' } }
+        { trackingId: { $regex: safeQ, $options: 'i' } },
+        { description: { $regex: safeQ, $options: 'i' } },
+        { address: { $regex: safeQ, $options: 'i' } }
       ];
     }
 
@@ -323,8 +541,17 @@ export const resolveComplaint = async (req, res) => {
     const {
       resolutionNotes = 'Civic issue inspected and resolved at exact geotagged location by PCMC field crew.',
       resolutionImage,
-      resolvedBy = { name: 'Rajesh Kumar', department: 'Roads', role: 'authority' }
+      resolvedBy
     } = req.body;
+
+    // Use authenticated officer identity if present in JWT session; otherwise fallback to request body
+    const effectiveResolvedBy = req.user
+      ? {
+          name: req.user.name || 'Municipal Officer',
+          department: req.user.department || 'Roads',
+          role: req.user.role || 'authority'
+        }
+      : (resolvedBy || { name: 'Rajesh Kumar', department: 'Roads', role: 'authority' });
 
     // Find by _id or trackingId
     const complaint = await Complaint.findOne({
@@ -337,11 +564,23 @@ export const resolveComplaint = async (req, res) => {
 
     const matchedAfter = (resolutionImage || getMatchedAfterImage(complaint.category, complaint.imageUrl) || '').trim();
 
+    const resolutionRecord = resolutionVerificationService.createResolutionRecord({
+      resolvedBy: effectiveResolvedBy,
+      resolutionNotes,
+      resolutionImage: matchedAfter
+    });
+
     complaint.status = 'resolved';
     complaint.resolutionNotes = resolutionNotes;
     complaint.resolutionImage = matchedAfter;
-    complaint.resolvedAt = new Date();
-    complaint.resolvedBy = resolvedBy;
+    complaint.resolvedAt = resolutionRecord.resolvedAt;
+    complaint.resolvedBy = effectiveResolvedBy;
+    complaint.resolutionAudit = {
+      autoCloseDeadline: resolutionRecord.autoCloseDeadline,
+      citizenConfirmationStatus: 'PENDING_CITIZEN_CONFIRMATION',
+      verificationResult: null,
+      confirmedAt: null
+    };
     await complaint.save();
 
     let adjustedCount = 1;
@@ -356,8 +595,10 @@ export const resolveComplaint = async (req, res) => {
             status: 'resolved',
             resolutionNotes,
             resolutionImage: matchedAfter,
-            resolvedAt: new Date(),
-            resolvedBy
+            resolvedAt: resolutionRecord.resolvedAt,
+            resolvedBy: effectiveResolvedBy,
+            'resolutionAudit.autoCloseDeadline': resolutionRecord.autoCloseDeadline,
+            'resolutionAudit.citizenConfirmationStatus': 'PENDING_CITIZEN_CONFIRMATION'
           }
         }
       );
@@ -368,8 +609,8 @@ export const resolveComplaint = async (req, res) => {
         status: 'resolved',
         resolutionNotes,
         resolutionImage: matchedAfter,
-        resolvedAt: new Date(),
-        resolvedBy: { name: resolvedBy.name, department: resolvedBy.department }
+        resolvedAt: resolutionRecord.resolvedAt,
+        resolvedBy: { name: effectiveResolvedBy.name, department: effectiveResolvedBy.department }
       });
     }
 
@@ -472,19 +713,42 @@ export const updateComplaintStatus = async (req, res) => {
 };
 
 /**
- * Process multilingual voice-to-text transcript using Groq
+ * Process multilingual voice-to-text transcript using Groq with deterministic fallback
  */
 export const processVoiceComplaint = async (req, res) => {
   try {
-    const { transcript } = req.body;
-    if (!transcript || !transcript.trim()) {
-      return res.status(400).json({ error: 'Transcript is required' });
+    const { transcript } = req.body || {};
+    const trimmed = (transcript || '').trim();
+    if (!trimmed) {
+      return res.status(400).json({
+        success: false,
+        status: 'INSUFFICIENT_EVIDENCE',
+        error: 'Transcript is required and cannot be empty.',
+        data: {
+          originalText: '',
+          translatedEnglish: '',
+          category: null,
+          confidence: null,
+          isClassified: false
+        }
+      });
     }
-    const result = await groqService.processVoiceTranscript(transcript.trim());
+    const result = await groqService.processVoiceTranscript(trimmed);
     return res.json({ success: true, data: result });
   } catch (error) {
     console.error('[processVoiceComplaint] Error:', error);
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({
+      success: false,
+      status: 'VOICE_PROCESSING_ERROR',
+      error: error.message || 'Failed to process voice transcript.',
+      data: {
+        originalText: req.body?.transcript || '',
+        translatedEnglish: req.body?.transcript || '',
+        category: null,
+        confidence: null,
+        isClassified: false
+      }
+    });
   }
 };
 
@@ -501,10 +765,41 @@ export const reopenComplaint = async (req, res) => {
 
     const complaint = await Complaint.findOne({
       $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { trackingId: id.toUpperCase() }]
-    });
+    }).select('+citizenSecretHash');
 
     if (!complaint) {
       return res.status(404).json({ error: 'Complaint not found.' });
+    }
+
+    // Citizen Reporting Credential Authorization:
+    // If complaint has a registered citizenSecretHash and the request is not authenticated as an officer (admin/authority),
+    // require the matching citizenSecret via 'x-citizen-secret' header or request body.
+    const isOfficer = req.user && ['admin', 'authority'].includes(req.user.role);
+    if (complaint.citizenSecretHash && !isOfficer) {
+      const providedSecret = req.headers['x-citizen-secret'] || req.body?.citizenSecret;
+      const isValid = verifyCitizenSecret(providedSecret, complaint.citizenSecretHash);
+      if (!isValid) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Valid citizen reporting secret or officer credential required to dispute this complaint.'
+        });
+      }
+    }
+
+    // Safety Invariant: Only resolved complaints can be disputed or re-opened
+    if (complaint.status !== 'resolved') {
+      return res.status(400).json({
+        success: false,
+        error: `Only resolved complaints can be disputed or re-opened. Current status: ${complaint.status}`
+      });
+    }
+
+    // Safety Invariant: Check 48-hour citizen dispute window
+    if (complaint.resolvedAt && resolutionVerificationService.checkAutoCloseEligibility(complaint.resolvedAt)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Dispute window expired. Complaints resolved more than 48 hours ago cannot be re-opened via standard citizen workflow.'
+      });
     }
 
     const nextReopenCount = (complaint.reopenedCount || 0) + 1;
@@ -522,6 +817,10 @@ export const reopenComplaint = async (req, res) => {
     complaint.citizenVerified = false;
     complaint.severity = 'critical';
     complaint.urgency = 'immediate';
+    complaint.resolutionAudit = {
+      ...(complaint.resolutionAudit || {}),
+      citizenConfirmationStatus: 'DISPUTED_BY_CITIZEN'
+    };
     await complaint.save();
 
     if (complaint.incidentId) {
@@ -539,7 +838,8 @@ export const reopenComplaint = async (req, res) => {
             ...(disputeImage ? { disputeImage } : {}),
             reopenedCount: nextReopenCount,
             reopenedAt: new Date(),
-            citizenVerified: false
+            citizenVerified: false,
+            'resolutionAudit.citizenConfirmationStatus': 'DISPUTED_BY_CITIZEN'
           }
         }
       );
@@ -559,7 +859,9 @@ export const reopenComplaint = async (req, res) => {
         incident.citizenVerified = false;
         incident.severity = 'critical';
         incident.urgency = 'immediate';
-        incident.priorityScore = Math.min(100, (incident.priorityScore || 80) + 15);
+        if (incident.priorityScore != null) {
+          incident.priorityScore = Math.min(100, incident.priorityScore + 15);
+        }
         await incident.save();
       }
     }
@@ -587,16 +889,36 @@ export const verifyComplaintResolution = async (req, res) => {
 
     const complaint = await Complaint.findOne({
       $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { trackingId: id.toUpperCase() }]
-    });
+    }).select('+citizenSecretHash');
 
     if (!complaint) {
       return res.status(404).json({ error: 'Complaint not found.' });
+    }
+
+    // Citizen Reporting Credential Authorization:
+    // If complaint has a registered citizenSecretHash and the request is not authenticated as an officer (admin/authority),
+    // require the matching citizenSecret via 'x-citizen-secret' header or request body.
+    const isOfficer = req.user && ['admin', 'authority'].includes(req.user.role);
+    if (complaint.citizenSecretHash && !isOfficer) {
+      const providedSecret = req.headers['x-citizen-secret'] || req.body?.citizenSecret;
+      const isValid = verifyCitizenSecret(providedSecret, complaint.citizenSecretHash);
+      if (!isValid) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Valid citizen reporting secret required to rate this complaint.'
+        });
+      }
     }
 
     complaint.citizenVerified = true;
     complaint.citizenRating = Math.min(5, Math.max(1, Number(rating) || 5));
     complaint.citizenFeedback = feedback;
     complaint.disputed = false;
+    complaint.resolutionAudit = {
+      ...(complaint.resolutionAudit || {}),
+      citizenConfirmationStatus: 'CONFIRMED_BY_CITIZEN',
+      confirmedAt: new Date()
+    };
     await complaint.save();
 
     if (complaint.incidentId) {
@@ -659,12 +981,21 @@ export const checkDuplicateComplaints = async (req, res) => {
       const coords = c.location?.coordinates;
       if (!coords || coords.length < 2) continue;
 
-      const dist = haversineMeters([targetLng, targetLat], coords);
+      const evalResult = duplicateDetectionService.evaluateCandidatePair(
+        {
+          coordinates: [targetLng, targetLat],
+          category: category && category !== 'all' ? category : undefined,
+          createdAt: new Date()
+        },
+        c
+      );
+
+      const dist = evalResult.distanceMeters !== Infinity ? evalResult.distanceMeters : haversineMeters([targetLng, targetLat], coords);
       const cCat = c.ai_analysis?.category || c.category || 'pothole';
       const sameCategory = !category || category === 'all' || cCat === category;
 
-      // Match if within radius & same category, OR within 80m regardless of category
-      if ((sameCategory && dist <= Number(radius)) || dist <= 80) {
+      // Match if candidate duplicate detected, or within radius & same category, OR within 80m regardless of category
+      if (evalResult.isCandidateDuplicate || (sameCategory && dist <= Number(radius)) || dist <= 80) {
         const incId = c.incidentId?._id ? String(c.incidentId._id) : String(c._id);
         if (seenIncidents.has(incId)) continue;
         seenIncidents.add(incId);
@@ -674,7 +1005,7 @@ export const checkDuplicateComplaints = async (req, res) => {
           trackingId: c.trackingId,
           incidentId: c.incidentId?._id || c.incidentId,
           category: cCat,
-          severity: c.ai_analysis?.severity || c.severity || 'high',
+          severity: c.ai_analysis?.severity || c.severity || null,
           status: c.status,
           address: c.address,
           description: c.description,
@@ -682,8 +1013,18 @@ export const checkDuplicateComplaints = async (req, res) => {
           distanceMeters: dist,
           sameCategory,
           reportCount: c.incidentId?.reportCount || c.mergedReportsCount || 1,
-          priorityScore: c.incidentId?.priorityScore || 84,
-          assignedTo: c.incidentId?.assignedTo?.name || 'PCMC Ward Field Engineer'
+          priorityScore: c.incidentId?.priorityScore != null
+            ? c.incidentId.priorityScore
+            : (c.ai_analysis?.priorityScore != null ? c.ai_analysis.priorityScore : null),
+          assignedTo: c.incidentId?.assignedTo?.name || 'PCMC Ward Field Engineer',
+          duplicateEvaluation: {
+            contractVersion: evalResult.contractVersion,
+            compositeScore: evalResult.compositeScore,
+            matchStatus: evalResult.matchStatus,
+            isCandidateDuplicate: evalResult.isCandidateDuplicate,
+            autoConsolidationEligible: evalResult.autoConsolidationEligible,
+            factors: evalResult.factors
+          }
         });
       }
     }

@@ -211,14 +211,33 @@ const ComplaintForm = () => {
               setDescription(spokenText);
             }
 
-            if (aiResult.category) {
-              setCategory(aiResult.category);
+            const validCategories = ['pothole', 'garbage', 'drainage', 'streetlight', 'water_leak', 'other'];
+            const detectedCat = (aiResult.category && validCategories.includes(aiResult.category)) ? aiResult.category : null;
+            const hasExistingImage = Boolean(imagePreview || imageFile);
+            const langLabel = voiceLanguage === 'mr-IN' ? 'Marathi' : voiceLanguage === 'hi-IN' ? 'Hindi' : 'English';
+
+            if (detectedCat) {
+              if (hasExistingImage) {
+                // Voice-derived category suggestions must never override stronger independent image evidence automatically
+                setVoiceNotice({
+                  type: 'info',
+                  text: `Auto-transcribed & translated from ${langLabel}! Voice suggested category: ${getCategoryLabel(detectedCat, language)}, but preserved your current selection because photo evidence is attached.`
+                });
+              } else {
+                setCategory(detectedCat);
+                setVoiceNotice({
+                  type: 'success',
+                  text: `Auto-transcribed & translated from ${langLabel}! Category detected as: ${getCategoryLabel(detectedCat, language)}.`
+                });
+              }
+            } else {
+              // No category detected or ambiguous/insufficient evidence: preserve existing category
+              setVoiceNotice({
+                type: 'info',
+                text: `Auto-transcribed & translated from ${langLabel}! Please select the issue category manually.`
+              });
             }
 
-            setVoiceNotice({
-              type: 'success',
-              text: `Auto-transcribed & translated from ${voiceLanguage === 'mr-IN' ? 'Marathi' : voiceLanguage === 'hi-IN' ? 'Hindi' : 'English'}! Category detected as: ${aiResult.category || 'Pothole'}.`
-            });
             setValidationErrors((prev) => ({ ...prev, description: null }));
           }
         } catch (err) {
@@ -226,7 +245,7 @@ const ComplaintForm = () => {
           setDescription((prev) => (prev ? `${prev} ${spokenText}` : spokenText));
           setVoiceNotice({
             type: 'info',
-            text: `Speech recorded: "${spokenText}"`
+            text: `Speech recorded: "${spokenText}". AI voice analysis unavailable; please select category manually.`
           });
         } finally {
           setIsProcessingVoice(false);

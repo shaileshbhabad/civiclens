@@ -5,11 +5,13 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import sharp from 'sharp';
 import { localVisionService } from './localVisionService.js';
+import { multimodalPipeline } from './evidence/multimodalPipeline.js';
+import { textExtractor } from './evidence/textExtractor.js';
+import { CANONICAL_SUBCATEGORIES, mapSubcategoryToLegacyCategory } from '../taxonomy/canonicalTaxonomy.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Robustly load server/.env regardless of process working directory
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 dotenv.config();
 
@@ -22,6 +24,20 @@ const PCMC_SENSITIVE_ZONES = [
   { name: 'Nehrunagar PCMC Stadium', coords: [73.8230, 18.6280], radius: 350, riskBonus: 16 },
   { name: 'Pimpri Railway Station Overbridge', coords: [73.8050, 18.6275], radius: 350, riskBonus: 16 }
 ];
+
+// Validated Category-to-Department Mapping Matrix
+export const CATEGORY_DEPARTMENT_MAP = {
+  pothole: 'Roads',
+  garbage: 'Sanitation',
+  drainage: 'Drainage & Storm',
+  streetlight: 'Electrical',
+  water_leak: 'Water Supply',
+  other: 'Central Triage Desk'
+};
+
+const VALID_CATEGORIES = ['pothole', 'garbage', 'drainage', 'streetlight', 'water_leak', 'other', 'none'];
+const VALID_SEVERITIES = ['critical', 'high', 'medium', 'low', 'none'];
+const VALID_URGENCIES = ['immediate', 'within_24h', 'within_3d', 'routine'];
 
 function getDistanceMeters(coord1, coord2) {
   if (!coord1 || !coord2) return Infinity;
@@ -40,9 +56,11 @@ function getDistanceMeters(coord1, coord2) {
 }
 
 /**
- * Intelligent civic issue analyzer powered by Groq LPU Vision & LLaMA Models
- * Supports multimodal Qwen 2.5 27B Vision (qwen/qwen3.8-27b) for real image defect inspection.
- * Falls back gracefully to rule-based civic heuristics if API key is not configured.
+ * Intelligent civic issue analyzer powered by Groq LPU Vision & Local PyTorch Model
+ * Phase 1 Stabilized:
+ * - Unbiased visual inspection (no citizen category priming)
+ * - Strict output validation & deterministic department mapping
+ * - Transparent evidence provenance tracking (never pretends text models inspected images)
  */
 export class GroqService {
   constructor() {
@@ -62,9 +80,6 @@ export class GroqService {
     return null;
   }
 
-  /**
-   * Get current Groq API operational status
-   */
   getStatus() {
     const client = this.getClient();
     const isConfigured = Boolean(client);
@@ -74,16 +89,13 @@ export class GroqService {
       provider: 'Groq Cloud SDK',
       visionModel: 'qwen/qwen3.8-27b',
       textModel: 'openai/gpt-oss-120b',
-      mode: isConfigured
-        ? 'Live Groq Cloud Ultra-Fast Multimodal Vision AI'
-        : 'Smart Municipal Heuristic Engine (Ready for GROQ_API_KEY)'
+      localModelStatus: localVisionService.getStatus()
     };
   }
 
   /**
    * Preprocess and optimize image payload using sharp.
    * Resizes large images (up to 48MP) to max 1024x1024, JPEG quality 80 (~80-250KB).
-   * This guarantees sub-second transmission and prevents Groq HTTP 413 (Request Entity Too Large).
    * @param {string} imageUrl
    * @returns {Promise<string|null>} base64 data URL
    */
@@ -102,14 +114,20 @@ export class GroqService {
           buffer = fs.readFileSync(clientPath);
         }
       } else if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://')) {
-        const response = await fetch(imageUrl);
-        const arrayBuf = await response.arrayBuffer();
-        buffer = Buffer.from(arrayBuf);
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4000);
+        try {
+          const response = await fetch(imageUrl, { signal: controller.signal });
+          const arrayBuf = await response.arrayBuffer();
+          buffer = Buffer.from(arrayBuf);
+        } finally {
+          clearTimeout(timeout);
+        }
       } else if (fs.existsSync(imageUrl)) {
         buffer = fs.readFileSync(imageUrl);
       }
 
-      if (!buffer) return null;
+      if (!buffer || buffer.length < 50) return null;
 
       // Downscale to 1024x1024 max bounding box, JPEG 80%
       const optimizedBuffer = await sharp(buffer)
@@ -119,8 +137,8 @@ export class GroqService {
 
       return `data:image/jpeg;base64,${optimizedBuffer.toString('base64')}`;
     } catch (err) {
-      console.warn('[GroqService] Image preprocessing fallback:', err.message);
-      if (imageUrl.startsWith('data:image/') || imageUrl.startsWith('http')) {
+      console.warn('[GroqService] Image preprocessing warning:', err.message);
+      if (imageUrl.startsWith('data:image/jpeg;base64,') && imageUrl.length < 1500000) {
         return imageUrl;
       }
       return null;
@@ -128,179 +146,270 @@ export class GroqService {
   }
 
   /**
-   * Analyze civic issue description, coordinates, and real uploaded photograph
+   * Analyze civic issue description, coordinates, and uploaded photograph
    * @param {string} description
-   * @param {string} category
+   * @param {string} categoryHint - Citizen selection (used ONLY for conflict detection, NOT for visual priming)
    * @param {string} address
    * @param {string} imageUrl
    * @param {Array<number>} coordinates - [lng, lat]
    * @returns {Promise<Object>}
    */
-  async analyzeReport(description = '', category = 'pothole', address = '', imageUrl = '', coordinates = [73.8159, 18.6231]) {
-    const client = this.getClient();
+  async analyzeReport(description = '', categoryHint = null, address = '', imageUrl = '', coordinates = [73.8159, 18.6231]) {
+    const startTime = Date.now();
 
-    // 1. High-Performance Server-Side Image Preprocessing & Compression
-    const imagePayload = await this.preprocessImagePayload(imageUrl);
+    try {
+      // Execute the Phase 2B Independent Multimodal Evidence & Late-Fusion Pipeline
+      const pipelineResult = await multimodalPipeline.process({
+        description,
+        imageUrl,
+        coordinates
+      });
 
-    // 2. Local Trained MobileNetV3 Prediction (Trained on PCMC dataset)
-    let localPred = null;
-    if (imagePayload) {
-      try {
-        localPred = await localVisionService.predict(imagePayload);
-        if (localPred && !localPred.error) {
-          console.log(`[CivicLens Model] Verified by user-trained MobileNetV3: ${localPred.predictedClass} (${Math.round(localPred.confidence * 100)}% conf, Defect: ${localPred.defectDetected})`);
+      const { classification, evidence, physicalSeverity, operationalPriority, routing, legacyAdaptation } = pipelineResult;
+
+      const isSuspectedNonCivic = classification.decisionState === 'UNSUPPORTED_CATEGORY';
+      const legacyCategory = classification.legacyCategory || 'other';
+
+      // Map severity: prefer deterministic physicalSeverity derivedLegacySeverity if available, else visual scale/safety status
+      let resolvedSeverity = physicalSeverity?.derivedLegacySeverity || null;
+      if (!resolvedSeverity) {
+        if (classification.isSafetyHazard) {
+          resolvedSeverity = 'critical';
+        } else if (evidence.visualEvidence?.cloudVLM?.estimatedPhysicalScale === 'SEVERE') {
+          resolvedSeverity = 'high';
+        } else if (evidence.visualEvidence?.cloudVLM?.estimatedPhysicalScale === 'MODERATE') {
+          resolvedSeverity = 'medium';
+        } else if (evidence.visualEvidence?.cloudVLM?.estimatedPhysicalScale === 'MINOR') {
+          resolvedSeverity = 'low';
         }
-      } catch (err) {
-        console.warn('[GroqService] Local model inference fallback:', err.message);
       }
-    }
 
-    // 3. Multimodal Vision Inspection using qwen/qwen3.8-27b
-    if (client && imagePayload) {
-      try {
-        const prompt = `You are the Lead Municipal AI Vision & Infrastructure Inspector for Pimpri-Chinchwad Municipal Corporation (PCMC), Pune.
-Citizen reported:
-- Description: "${description}"
-- Category: "${category}"
-- Address: "${address}"
+      const resolvedUrgency = classification.resolvedUrgency || null;
+      const urgencyContext = classification.urgencyContext || null;
 
-Your official municipal tasks:
-1. CAREFULLY INSPECT THE IMAGE: Examine the physical surface, pavement condition, debris, or infrastructure shown.
-2. DEFECT VERIFICATION: Determine if there is a real municipal civic defect (e.g. road pothole/cavity, uncollected garbage, overflowing drainage/sewage, broken streetlight/electrical fault, water pipeline burst).
-   - If the image shows a clean road, selfie, animal, random object, indoor room, or non-civic scene, set "defectDetected": false and "category": "none".
-3. If a defect is present, determine the TRUE category ("pothole", "garbage", "drainage", "streetlight", "water_leak", "other"), severity level ("critical", "high", "medium", "low"), extract 3 to 5 specific physical visual features (e.g. "deep jagged cavity in traffic lane", "exposed aggregate", "standing puddle water"), and estimate visual hazard score (0 to 100).
-4. Explain your visual diagnosis in 2-3 professional, transparent sentences.
+      const visualFeatures = evidence.visualEvidence?.cloudVLM?.detectedObjects?.length > 0
+        ? evidence.visualEvidence.cloudVLM.detectedObjects
+        : (legacyAdaptation.defectDetected ? ['Civic defect inspection completed'] : ['Surface intact', 'No visible damage']);
 
-Respond ONLY with a JSON object strictly matching this schema:
-{
-  "defectDetected": boolean,
-  "category": "pothole" | "garbage" | "drainage" | "streetlight" | "water_leak" | "other" | "none",
-  "severity": "critical" | "high" | "medium" | "low" | "none",
-  "confidence": number between 0.70 and 0.99,
-  "visualFeatures": ["specific feature 1", "specific feature 2", "specific feature 3"],
-  "visualHazardScore": number between 0 and 100,
-  "department": "Roads" | "Sanitation" | "Drainage & Storm" | "Electrical" | "Water Supply" | "Public Works",
-  "urgency": "immediate" | "within_24h" | "within_3d" | "routine",
-  "explanation": "Official municipal AI inspection diagnosis"
-}`;
+      // Structured hazard semantics & legacy compatibility tier (Safety Gate Requirement 2)
+      const visualHazardScore = classification.visualHazardScore != null ? classification.visualHazardScore : null;
+      const legacyScoreExplanation = classification.legacyScoreExplanation || null;
+      const hazardDetected = classification.hazardDetected != null ? classification.hazardDetected : null;
+      const hazardType = classification.hazardType || null;
+      const hazardEvidence = classification.hazardEvidence || [];
+      const hazardAssessmentStatus = classification.hazardAssessmentStatus || 'UNASSESSED';
 
-        const chatCompletion = await client.chat.completions.create({
-          model: 'qwen/qwen3.8-27b',
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                { type: 'image_url', image_url: { url: imagePayload } }
-              ]
-            }
-          ],
-          temperature: 0.1,
-          response_format: { type: 'json_object' }
-        });
+      const candidateDepartment = routing?.candidateDepartment || classification.candidateDepartment || 'Central Triage Desk';
+      const assignedDepartment = routing?.assignedDepartment || classification.assignedDepartment || 'Central Triage Desk';
+      const routingStatus = routing?.routingStatus || classification.routingStatus || 'UNVERIFIED_DEFAULT';
+      const isJurisdictionVerified = routing ? routing.dispatchGatePassed : Boolean(classification.isJurisdictionVerified);
 
-        const content = chatCompletion.choices[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(content);
-          const computed = this.computePriorityAndFactors(parsed, address, coordinates, 'qwen/qwen3.8-27b');
-          if (localPred && !localPred.error) {
-            computed.localModel = localPred;
-          }
-          return computed;
-        }
-      } catch (err) {
-        console.warn('[GroqService] Vision API call failed, falling back to local trained model / heuristic:', err.message);
-      }
-    }
-
-    // 4. Primary Local Model Fallback (User-Trained MobileNetV3) if Vision API fails or offline
-    if (localPred && !localPred.error) {
-      console.log('[GroqService] Using user-trained MobileNetV3 model as primary verification engine');
-      const isDefect = localPred.defectDetected;
-      const detectedCat = localPred.category || 'other';
-      const severity = isDefect ? (localPred.confidence > 0.85 ? 'high' : 'medium') : 'none';
-      const visualFeatures = isDefect
-        ? [`${detectedCat} defect verified by trained PCMC model`, `Physical anomaly confirmed (${Math.round(localPred.confidence * 100)}% confidence)`]
-        : ['Surface appears clear', 'No active civic defect verified in photograph'];
-
-      const parsed = {
-        defectDetected: isDefect,
-        category: isDefect ? detectedCat : 'none',
-        severity,
-        urgency: isDefect ? 'within_24h' : 'routine',
-        department: detectedCat === 'garbage' ? 'Sanitation' : detectedCat === 'pothole' ? 'Roads' : 'Public Works',
-        confidence: localPred.confidence,
+      return {
+        category: legacyCategory,
+        subcategoryId: classification.canonicalSubcategory,
+        canonicalMacroCategory: classification.canonicalMacroCategory,
+        decisionState: classification.decisionState,
+        candidateDepartment,
+        assignedDepartment,
+        routingStatus,
+        isJurisdictionVerified,
+        hazardDetected,
+        hazardType,
+        hazardEvidence,
+        hazardAssessmentStatus,
+        hazardModel: operationalPriority?.hazardGovernance || null,
+        visualHazardScore,
+        legacyScoreExplanation,
+        confidence: classification.rawModelConfidence,
+        rawModelConfidence: classification.rawModelConfidence,
+        calibratedProbability: null, // Strictly null: uncalibrated in Phase 2B
+        secondarySubcategories: classification.secondarySubcategories || [],
+        isSafetyHazard: classification.isSafetyHazard,
+        contradictionDetected: classification.contradictionDetected,
+        contradictionDetails: classification.contradictionDetails,
+        candidateSubcategories: classification.candidateSubcategories || [],
+        severity: resolvedSeverity,
+        urgency: resolvedUrgency,
+        urgencyContext,
+        imageValid: evidence.visualEvidence?.imageQuality?.isUsable !== false,
+        defectDetected: !isSuspectedNonCivic,
+        imageAnalyzed: evidence.visualEvidence?.status === 'COMPLETED',
+        reviewFlag: legacyAdaptation.reviewFlag,
+        reviewReason: legacyAdaptation.reviewReason,
+        analysisStatus: legacyAdaptation.analysisStatus,
         visualFeatures,
-        visualHazardScore: isDefect ? Math.round(localPred.confidence * 85) : 0,
-        explanation: isDefect
-          ? `CivicLens trained MobileNetV3 model verified ${detectedCat} defect with ${Math.round(localPred.confidence * 100)}% confidence.`
-          : `CivicLens trained MobileNetV3 model inspected photograph and found no active civic defect (classified as clean surface with ${Math.round(localPred.confidence * 100)}% confidence).`
+        priorityScore: operationalPriority?.score ?? null, // Phase 2C.2 Operational Priority Score
+        physicalSeverity: physicalSeverity || null,
+        operationalPriority: operationalPriority || null,
+        routing: routing || null,
+        priorityFactors: {
+          severityWeight: operationalPriority?.breakdown?.physicalSeverity?.score ?? null,
+          locationWeight: operationalPriority?.breakdown?.localityRisk?.score ?? 12,
+          frequencyWeight: operationalPriority?.breakdown?.incidentFrequency?.score ?? 12,
+          impactWeight: operationalPriority?.breakdown?.trafficExposure?.score ?? 5,
+          historyWeight: operationalPriority?.breakdown?.chronicRecurrence?.score ?? 3
+        },
+        diagnostic: {
+          fusionDetails: classification.contradictionDetails || null,
+          textFindings: evidence.textualEvidence?.extractedKeywords || [],
+          modalities: evidence.modalitiesProcessed,
+          pipelineDurationMs: Date.now() - startTime
+        },
+        matchedZone: address || '',
+        modelUsed: evidence.visualEvidence?.provenance?.extractorName || 'multimodal_late_fusion',
+        explanation: classification.contradictionDetails || (classification.isSafetyHazard ? `High priority safety hazard: ${classification.subcategoryNameEn}` : `Classified as ${classification.subcategoryNameEn} (${classification.canonicalSubcategory})`),
+        localModel: evidence.visualEvidence?.localClassifier || null,
+        evidence,
+        durationMs: Date.now() - startTime
       };
+    } catch (err) {
+      console.warn('[GroqService] Multimodal pipeline error, falling back to heuristic engine:', err.message);
+      const fallbackResult = this.fallbackAnalysis(description, categoryHint, address, coordinates);
+      fallbackResult.durationMs = Date.now() - startTime;
+      return fallbackResult;
+    }
+  }
 
-      const computed = this.computePriorityAndFactors(parsed, address, coordinates, 'local_mobilenet_v3');
-      computed.localModel = localPred;
-      return computed;
+  /**
+   * Validate and normalize AI output fields.
+   * STRICT GUARD: Never fabricates missing or invalid attributes into plausible values.
+   * Invalid categories become 'unknown'. Invalid severities/urgencies become null.
+   * Invalid numbers are never coerced to arbitrary defaults like 55.
+   */
+  validateAndNormalizeAIOutput(output = {}) {
+    const rawCategory = typeof output.category === 'string' ? output.category.trim() : null;
+    const rawSeverity = typeof output.severity === 'string' ? output.severity.trim() : null;
+    const rawUrgency = typeof output.urgency === 'string' ? output.urgency.trim() : null;
+    const rawHazardScore = output.visualHazardScore;
+    const rawConfidence = output.confidence;
+
+    const validationIssues = [];
+
+    // 1. Category Validation
+    // Recognized civic classes that can map to municipal departments
+    const SUPPORTED_CIVIC_CATEGORIES = ['pothole', 'garbage', 'drainage', 'streetlight', 'water_leak'];
+    let category = null;
+    let isCategoryKnown = false;
+
+    if (rawCategory && SUPPORTED_CIVIC_CATEGORIES.includes(rawCategory.toLowerCase())) {
+      category = rawCategory.toLowerCase();
+      isCategoryKnown = true;
+    } else if (rawCategory && rawCategory.toLowerCase() === 'other') {
+      category = 'other';
+      isCategoryKnown = true;
+    } else if (rawCategory && rawCategory.toLowerCase() === 'none') {
+      category = 'none';
+      isCategoryKnown = true;
+    } else {
+      // Must NOT fabricate pothole or substitute citizen hint!
+      category = 'unknown';
+      validationIssues.push(`Category "${rawCategory}" is invalid or unsupported by municipal taxonomy.`);
     }
 
-    // 3. Text LLM analysis if image payload failed or is missing
-    if (client) {
-      try {
-        const textPrompt = `You are the municipal AI dispatcher for Pimpri-Chinchwad Municipal Corporation (PCMC), Pune.
-Analyze this citizen civic grievance:
-Description: "${description}"
-Category hint: "${category}"
-Location: "${address}"
-
-Respond ONLY with a valid JSON object strictly matching this schema:
-{
-  "defectDetected": true,
-  "category": "pothole" | "garbage" | "drainage" | "streetlight" | "water_leak" | "other",
-  "severity": "critical" | "high" | "medium" | "low",
-  "urgency": "immediate" | "within_24h" | "within_3d" | "routine",
-  "department": "Roads" | "Sanitation" | "Drainage & Storm" | "Electrical" | "Water Supply" | "Public Works",
-  "confidence": 0.88,
-  "visualFeatures": ["reported defect at location", "surface irregularity"],
-  "visualHazardScore": 70,
-  "explanation": "Municipal diagnosis based on citizen description and locality.",
-  "priorityScore": 70
-}`;
-
-        const textCompletion = await client.chat.completions.create({
-          messages: [{ role: 'user', content: textPrompt }],
-          model: 'openai/gpt-oss-120b',
-          temperature: 0.1,
-          response_format: { type: 'json_object' }
-        });
-
-        const content = textCompletion.choices[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(content);
-          return this.computePriorityAndFactors(parsed, address, coordinates, 'openai/gpt-oss-120b');
-        }
-      } catch (err) {
-        console.warn('[GroqService] Text LLM call failed:', err.message);
+    // 2. Severity Validation (Never fabricate medium if invalid or missing!)
+    let severity = null;
+    if (rawSeverity && ['critical', 'high', 'medium', 'low'].includes(rawSeverity.toLowerCase())) {
+      severity = rawSeverity.toLowerCase();
+    } else if (rawSeverity && rawSeverity.toLowerCase() === 'none') {
+      severity = 'none';
+    } else {
+      severity = null;
+      if (rawSeverity !== undefined && rawSeverity !== null) {
+        validationIssues.push(`Severity "${rawSeverity}" is invalid or unrecognized.`);
       }
     }
 
-    // 4. Heuristic Fallback Engine
-    return this.fallbackAnalysis(description, category, address, coordinates);
+    // 3. Urgency Validation (Never fabricate within_24h if invalid or missing!)
+    let urgency = null;
+    if (rawUrgency && ['immediate', 'within_24h', 'within_3d', 'routine'].includes(rawUrgency.toLowerCase())) {
+      urgency = rawUrgency.toLowerCase();
+    } else {
+      urgency = null;
+      if (rawUrgency !== undefined && rawUrgency !== null) {
+        validationIssues.push(`Urgency "${rawUrgency}" is invalid or unrecognized.`);
+      }
+    }
+
+    // 4. Visual Hazard Score Validation (0 to 100) (Never fabricate 55!)
+    let visualHazardScore = null;
+    if (typeof rawHazardScore === 'number' && !isNaN(rawHazardScore) && rawHazardScore >= 0 && rawHazardScore <= 100) {
+      visualHazardScore = Math.round(rawHazardScore);
+    } else {
+      visualHazardScore = null;
+      if (rawHazardScore !== undefined && rawHazardScore !== null) {
+        validationIssues.push(`Visual hazard score "${rawHazardScore}" is out of bounds [0-100] or invalid.`);
+      }
+    }
+
+    // 5. Confidence Score Validation (0.0 to 1.0) (Never fabricate 0.85!)
+    let confidence = null;
+    if (typeof rawConfidence === 'number' && !isNaN(rawConfidence) && rawConfidence >= 0.0 && rawConfidence <= 1.0) {
+      confidence = Math.round(rawConfidence * 1000) / 1000;
+    } else {
+      confidence = null;
+      if (rawConfidence !== undefined && rawConfidence !== null) {
+        validationIssues.push(`Confidence score "${rawConfidence}" is out of bounds [0.0-1.0] or invalid.`);
+      }
+    }
+
+    // 6. Defect Detection Status
+    const defectDetected = typeof output.defectDetected === 'boolean'
+      ? output.defectDetected
+      : (category === 'none' ? false : (isCategoryKnown ? true : null));
+
+    // 7. Department Routing
+    // Only map if category is a supported civic category.
+    // If unknown, unsupported, or none -> strictly 'Central Triage Desk'
+    const department = (isCategoryKnown && CATEGORY_DEPARTMENT_MAP[category])
+      ? CATEGORY_DEPARTMENT_MAP[category]
+      : 'Central Triage Desk';
+
+    const hasValidationIssues = validationIssues.length > 0;
+    const reviewFlag = hasValidationIssues || category === 'unknown' || severity === null || defectDetected === null;
+
+    return {
+      defectDetected,
+      category,
+      severity,
+      urgency,
+      department,
+      confidence,
+      visualFeatures: Array.isArray(output.visualFeatures)
+        ? output.visualFeatures.filter(f => typeof f === 'string' && f.trim().length > 0).slice(0, 5)
+        : [],
+      visualHazardScore,
+      explanation: output.explanation || (reviewFlag ? 'Model output contained unverified or malformed attributes; routed for review.' : 'Visual evaluation complete.'),
+      reviewFlag,
+      reviewReason: hasValidationIssues ? validationIssues.join('; ') : '',
+      diagnostic: {
+        rawAiOutput: output,
+        validationIssues
+      }
+    };
   }
 
   /**
    * Compute transparent 5-factor priority formula:
    * Priority = Severity (0-35) + Location (0-25) + Frequency (0-25) + Impact (0-10) + History (0-5)
+   * If severity or visualHazardScore is unavailable, priorityScore is null (not fabricated).
    */
-  computePriorityAndFactors(parsedData, address, coordinates, modelUsed = 'qwen/qwen3.8-27b') {
+  computePriorityAndFactors(parsedData, address, coordinates, modelUsed, analysisStatus, imageAnalyzed) {
     const isDefect = parsedData.defectDetected !== false && parsedData.category !== 'none';
-    const visualScore = parsedData.visualHazardScore != null
-      ? parsedData.visualHazardScore
-      : parsedData.severity === 'critical' ? 92 : parsedData.severity === 'high' ? 78 : parsedData.severity === 'medium' ? 55 : 30;
+    const visualScore = typeof parsedData.visualHazardScore === 'number' ? parsedData.visualHazardScore : null;
 
     // Factor 1: Visual Severity Weight (0 to 35 pts)
-    const severityWeight = isDefect ? Math.round((visualScore / 100) * 35) : 0;
+    let severityWeight = null;
+    if (isDefect && visualScore !== null) {
+      severityWeight = Math.round((visualScore / 100) * 35);
+    } else if (isDefect && parsedData.severity) {
+      severityWeight = parsedData.severity === 'critical' ? 30
+        : parsedData.severity === 'high' ? 22
+        : parsedData.severity === 'medium' ? 15
+        : parsedData.severity === 'low' ? 8 : null;
+    }
 
     // Factor 2: Locality Proximity Risk (0 to 25 pts)
-    let locationWeight = isDefect ? 12 : 0; // baseline municipal area
+    let locationWeight = isDefect ? 12 : 0;
     let matchedZoneName = null;
     if (isDefect && coordinates && coordinates.length === 2) {
       for (const zone of PCMC_SENSITIVE_ZONES) {
@@ -313,7 +422,7 @@ Respond ONLY with a valid JSON object strictly matching this schema:
       }
     }
 
-    // Factor 3: Initial Frequency Weight (0 to 25 pts) - baseline for 1st report is 12 pts
+    // Factor 3: Baseline Frequency Weight (0 to 25 pts)
     const frequencyWeight = isDefect ? 12 : 0;
 
     // Factor 4: Traffic Impact Weight (0 to 10 pts)
@@ -329,21 +438,28 @@ Respond ONLY with a valid JSON object strictly matching this schema:
     // Factor 5: Historical Recurrence Index (0 to 5 pts)
     const historyWeight = isDefect ? 3 : 0;
 
-    // Total Composite Priority Score (0 to 99)
-    const totalPriorityScore = !isDefect
-      ? 0
-      : Math.min(99, Math.max(20, severityWeight + locationWeight + frequencyWeight + impactWeight + historyWeight));
+    // Composite Priority Score (0 to 99)
+    const hasUncertainWeights = severityWeight === null;
+    const calculatedScore = hasUncertainWeights
+      ? null
+      : (!isDefect
+          ? 0
+          : Math.min(99, Math.max(0, severityWeight + locationWeight + frequencyWeight + impactWeight + historyWeight)));
+
+    const totalPriorityScore = calculatedScore;
+    const provisionalScore = calculatedScore;
 
     return {
       defectDetected: isDefect,
-      category: isDefect ? parsedData.category || 'pothole' : 'none',
-      severity: isDefect ? parsedData.severity || 'medium' : 'none',
-      urgency: isDefect ? parsedData.urgency || 'within_24h' : 'routine',
-      department: parsedData.department || (isDefect ? 'Roads' : 'Municipal Inspection'),
-      confidence: parsedData.confidence || 0.95,
-      visualFeatures: Array.isArray(parsedData.visualFeatures) ? parsedData.visualFeatures : (isDefect ? ['Defect verified on site'] : ['Surface intact', 'No visible damage']),
-      visualHazardScore: isDefect ? visualScore : 0,
+      category: parsedData.category || 'unknown',
+      severity: parsedData.severity || null,
+      urgency: parsedData.urgency || null,
+      department: parsedData.department || 'Central Triage Desk',
+      confidence: parsedData.confidence != null ? parsedData.confidence : null,
+      visualFeatures: parsedData.visualFeatures || [],
+      visualHazardScore: visualScore,
       priorityScore: totalPriorityScore,
+      provisionalPriorityScore: provisionalScore,
       priorityFactors: {
         severityWeight,
         locationWeight,
@@ -353,42 +469,235 @@ Respond ONLY with a valid JSON object strictly matching this schema:
       },
       matchedZone: matchedZoneName,
       modelUsed,
+      analysisStatus,
+      imageAnalyzed,
       imageValid: isDefect,
-      explanation: parsedData.explanation || `Municipal AI verified ${parsedData.severity || 'medium'} ${parsedData.category || 'civic'} issue.`,
-      source: modelUsed.includes('qwen') ? 'qwen_multimodal_vision_ai' : 'groq_cloud_llm'
+      explanation: parsedData.explanation,
+      reviewFlag: Boolean(parsedData.reviewFlag || hasUncertainWeights || parsedData.category === 'unknown'),
+      reviewReason: parsedData.reviewReason || (hasUncertainWeights ? 'Severity or hazard score unavailable from AI model.' : ''),
+      diagnostic: parsedData.diagnostic || null,
+      physicalSeverity: null,
+      operationalPriority: null,
+      source: modelUsed.includes('qwen') ? 'qwen_multimodal_vision_ai' : modelUsed.includes('local') ? 'local_mobilenet_v3' : 'fallback_engine'
     };
   }
 
   /**
-   * Translate and structure voice transcript into civic grievance details
+   * Rule-based fallback classifier
    */
-  async processVoiceTranscript(rawTranscript = '') {
-    const client = this.getClient();
-    if (!rawTranscript || !rawTranscript.trim()) {
+  fallbackAnalysis(description = '', categoryHint = null, address = '', coordinates = [73.8159, 18.6231]) {
+    const text = (description + ' ' + address).toLowerCase();
+
+    let resolvedCategory = 'unknown';
+    let severity = null;
+    let urgency = null;
+    let visualHazardScore = null;
+    let visualFeatures = ['Heuristic text keyword analysis (Vision unavailable)'];
+
+    if (text.includes('pothole') || text.includes('crater') || text.includes('asphalt') || text.includes('road surface')) {
+      resolvedCategory = 'pothole';
+      visualFeatures = ['Pavement defect keyword match'];
+    } else if (text.includes('garbage') || text.includes('waste') || text.includes('dump') || text.includes('trash') || text.includes('debris')) {
+      resolvedCategory = 'garbage';
+      visualFeatures = ['Solid waste keyword match'];
+    } else if (text.includes('drain') || text.includes('sewer') || text.includes('waterlog') || text.includes('overflow') || text.includes('flood')) {
+      resolvedCategory = 'drainage';
+      visualFeatures = ['Drainage defect keyword match'];
+    } else if (text.includes('street light') || text.includes('streetlight') || text.includes('lamp') || text.includes('pole') || text.includes('dark')) {
+      resolvedCategory = 'streetlight';
+      visualFeatures = ['Streetlight defect keyword match'];
+    } else if (text.includes('leak') || text.includes('pipeline') || text.includes('water supply') || text.includes('burst')) {
+      resolvedCategory = 'water_leak';
+      visualFeatures = ['Water supply leak keyword match'];
+    } else if (categoryHint && ['pothole', 'garbage', 'drainage', 'streetlight', 'water_leak'].includes(categoryHint)) {
+      resolvedCategory = categoryHint;
+      visualFeatures = ['Citizen category hint (Unverified by AI)'];
+    }
+
+    if (text.includes('dangerous') || text.includes('accident') || text.includes('hospital') || text.includes('school') || text.includes('deep')) {
+      severity = 'critical';
+      urgency = 'immediate';
+      visualHazardScore = 90;
+    } else if (text.includes('busy') || text.includes('highway') || text.includes('major') || text.includes('large')) {
+      severity = 'high';
+      urgency = 'within_24h';
+      visualHazardScore = 75;
+    } else if (text.includes('small') || text.includes('minor')) {
+      severity = 'low';
+      urgency = 'within_3d';
+      visualHazardScore = 40;
+    } else if (resolvedCategory !== 'unknown') {
+      severity = 'medium';
+      urgency = 'within_24h';
+      visualHazardScore = 50;
+    }
+
+    const department = CATEGORY_DEPARTMENT_MAP[resolvedCategory] || 'Central Triage Desk';
+
+    const parsed = {
+      defectDetected: resolvedCategory !== 'none',
+      category: resolvedCategory,
+      severity,
+      urgency,
+      department,
+      confidence: resolvedCategory !== 'unknown' ? 0.70 : null,
+      visualFeatures,
+      visualHazardScore,
+      explanation: resolvedCategory !== 'unknown'
+        ? `Rule-based municipal triage identified ${severity || 'unspecified'} ${resolvedCategory.replace('_', ' ')} issue at ${address || 'geotagged coordinates'}. Dispatched to ${department}.`
+        : `Rule-based municipal triage could not determine category from text description; queued for human review.`,
+      reviewFlag: resolvedCategory === 'unknown' || severity === null,
+      reviewReason: resolvedCategory === 'unknown' ? 'Heuristic engine could not determine defect category; routed for review.' : ''
+    };
+
+    return this.computePriorityAndFactors(parsed, address, coordinates, 'smart_heuristic_engine', 'ANALYSIS_HEURISTIC_FALLBACK', false);
+  }
+
+  /**
+   * Deterministic vernacular lexical matcher for voice transcripts when Groq LLM is unavailable
+   * @param {string} rawTranscript
+   * @returns {Object}
+   */
+  fallbackVoiceProcessing(rawTranscript = '') {
+    const trimmed = (rawTranscript || '').trim();
+    if (!trimmed) {
       return {
+        success: false,
+        status: 'INSUFFICIENT_EVIDENCE',
         originalText: '',
         translatedEnglish: '',
-        category: 'pothole',
-        description: ''
+        category: null,
+        confidence: null,
+        isClassified: false,
+        reason: 'Empty or missing voice transcript'
       };
     }
 
+    // Use TextExtractor's canonical multilingual lexical dictionary
+    const lexical = textExtractor.matchLexicalKeywords(trimmed);
+    const candidates = lexical.candidates || [];
+
+    // If zero lexical hits, do NOT fabricate or default to any category
+    if (candidates.length === 0) {
+      return {
+        success: true,
+        status: 'FALLBACK_UNCLASSIFIED',
+        originalText: trimmed,
+        translatedEnglish: trimmed,
+        category: null,
+        confidence: null,
+        isClassified: false
+      };
+    }
+
+    // Map candidate subcategories to legacy macro categories
+    const categoryHits = new Map();
+    for (const cand of candidates) {
+      const legacyCat = mapSubcategoryToLegacyCategory(cand.subcategoryId);
+      if (legacyCat && legacyCat !== 'other') {
+        const current = categoryHits.get(legacyCat) || { totalWeight: 0, maxConf: 0, hitCount: 0 };
+        current.totalWeight += cand.confidence;
+        current.maxConf = Math.max(current.maxConf, cand.confidence);
+        current.hitCount += 1;
+        categoryHits.set(legacyCat, current);
+      }
+    }
+
+    // If no specific civic categories mapped
+    if (categoryHits.size === 0) {
+      return {
+        success: true,
+        status: 'FALLBACK_UNCLASSIFIED',
+        originalText: trimmed,
+        translatedEnglish: trimmed,
+        category: null,
+        confidence: null,
+        isClassified: false
+      };
+    }
+
+    // Sort by totalWeight (number of subcategory hits and strength)
+    const sorted = Array.from(categoryHits.entries()).sort((a, b) => {
+      if (b[1].totalWeight !== a[1].totalWeight) {
+        return b[1].totalWeight - a[1].totalWeight;
+      }
+      return b[1].maxConf - a[1].maxConf;
+    });
+    const top = sorted[0];
+
+    // Check for ambiguity (competing categories with close total weight and equal hit count)
+    if (sorted.length > 1) {
+      const runnerUp = sorted[1];
+      const weightDiff = top[1].totalWeight - runnerUp[1].totalWeight;
+      if (weightDiff < 0.25 && top[1].hitCount === runnerUp[1].hitCount) {
+        return {
+          success: true,
+          status: 'AMBIGUOUS_UNCLASSIFIED',
+          originalText: trimmed,
+          translatedEnglish: trimmed,
+          category: null,
+          confidence: null,
+          isClassified: false,
+          reason: `Ambiguous transcript matches multiple categories: ${sorted.map(s => s[0]).join(', ')}`
+        };
+      }
+    }
+
+    return {
+      success: true,
+      status: 'FALLBACK_LEXICAL',
+      originalText: trimmed,
+      translatedEnglish: trimmed,
+      category: top[0],
+      confidence: top[1].maxConf,
+      isClassified: true
+    };
+  }
+
+  /**
+   * Process multilingual voice transcript into civic grievance details
+   */
+  async processVoiceTranscript(rawTranscript = '') {
+    const trimmed = (rawTranscript || '').trim();
+    if (!trimmed) {
+      return {
+        success: false,
+        status: 'INSUFFICIENT_EVIDENCE',
+        originalText: '',
+        translatedEnglish: '',
+        category: null,
+        confidence: null,
+        isClassified: false,
+        reason: 'Empty or missing voice transcript'
+      };
+    }
+
+    const client = this.getClient();
     if (client) {
       try {
         const prompt = `You are the multilingual civic grievance processor for Pimpri Chinchwad Municipal Corporation (PCMC).
 A citizen spoke the following civic grievance in Marathi, Hindi, or Indian English:
-"${rawTranscript}"
+"${trimmed}"
 
 Task:
-1. Translate and polish into clear, formal English description for municipal workers.
-2. Identify the most probable category from: ["pothole", "garbage", "drainage", "streetlight", "water_leak", "other"].
-3. Preserve specific landmark names mentioned in Pimpri-Chinchwad (e.g. DY Patil, Sant Tukaram Nagar, YCM Hospital).
+1. Translate and polish into clear, formal English description for municipal workers. Preserve specific landmark names mentioned in Pimpri-Chinchwad (e.g. DY Patil, Sant Tukaram Nagar, YCM Hospital, Bhosari, Akurdi, Chinchwad Station).
+2. Classify the civic issue into ONE of these supported categories ONLY if clearly indicated:
+   - "pothole": Potholes, road surface damage, craters
+   - "garbage": Solid waste, overflowing bins, open garbage dumps
+   - "drainage": Blocked gutters, overflowing sewage, broken drain covers
+   - "streetlight": Dark streetlights, broken poles, sparking wires
+   - "water_leak": Water pipeline burst, municipal tap leakage, contaminated drinking water
+   - "other": Other valid municipal infrastructure issues
+3. If the transcript is ambiguous, unintelligible, non-civic (e.g. greetings, testing, personal conversation), or lacks clear evidence to determine a category with confidence, set "category": null and "isClassified": false.
 
 Respond ONLY with a JSON object strictly matching:
 {
-  "originalText": "${rawTranscript}",
+  "originalText": "${trimmed}",
   "translatedEnglish": "Clear English summary of what the citizen reported",
-  "category": "pothole" | "garbage" | "drainage" | "streetlight" | "water_leak" | "other"
+  "category": "pothole" | "garbage" | "drainage" | "streetlight" | "water_leak" | "other" | null,
+  "confidence": number between 0.0 and 1.0 (or null if unclassified),
+  "isClassified": true | false,
+  "status": "CLASSIFIED" | "AMBIGUOUS_UNCLASSIFIED" | "INSUFFICIENT_EVIDENCE"
 }`;
 
         const completion = await client.chat.completions.create({
@@ -399,83 +708,32 @@ Respond ONLY with a JSON object strictly matching:
         });
 
         const res = JSON.parse(completion.choices[0]?.message?.content || '{}');
-        if (res.translatedEnglish) {
-          return res;
+        if (res && typeof res === 'object') {
+          const validCategories = new Set(['pothole', 'garbage', 'drainage', 'streetlight', 'water_leak', 'other']);
+          const hasValidCategory = validCategories.has(res.category);
+          const isClassified = Boolean(res.isClassified && hasValidCategory);
+          const effectiveCategory = isClassified ? res.category : null;
+          const effectiveConfidence = (isClassified && typeof res.confidence === 'number' && res.confidence >= 0 && res.confidence <= 1)
+            ? res.confidence
+            : null;
+
+          return {
+            success: true,
+            status: isClassified ? (res.status || 'CLASSIFIED') : (res.status || 'AMBIGUOUS_UNCLASSIFIED'),
+            originalText: res.originalText || trimmed,
+            translatedEnglish: res.translatedEnglish || trimmed,
+            category: effectiveCategory,
+            confidence: effectiveConfidence,
+            isClassified
+          };
         }
       } catch (err) {
-        console.warn('[GroqService] processVoiceTranscript LLM failed:', err.message);
+        console.warn('[GroqService] processVoiceTranscript LLM notice, falling back to lexical analysis:', err.message);
       }
     }
 
-    return {
-      originalText: rawTranscript,
-      translatedEnglish: rawTranscript,
-      category: 'pothole'
-    };
-  }
-
-  /**
-   * Rule-based fallback classifier with transparent 5-factor scoring
-   */
-  fallbackAnalysis(description = '', category = 'pothole', address = '', coordinates = [73.8159, 18.6231]) {
-    const text = (description + ' ' + address).toLowerCase();
-
-    let resolvedCategory = category || 'pothole';
-    let severity = 'medium';
-    let urgency = 'within_24h';
-    let department = 'Roads';
-    let visualHazardScore = 65;
-    let visualFeatures = ['Municipal infrastructure defect'];
-
-    if (text.includes('pothole') || text.includes('crater') || text.includes('asphalt') || text.includes('road surface')) {
-      resolvedCategory = 'pothole';
-      department = 'Roads';
-      visualFeatures = ['Pavement depression', 'Asphalt surface breakage', 'Road lane obstruction'];
-    } else if (text.includes('garbage') || text.includes('waste') || text.includes('dump') || text.includes('trash') || text.includes('debris')) {
-      resolvedCategory = 'garbage';
-      department = 'Sanitation';
-      visualFeatures = ['Accumulated solid waste', 'Refuse spillage', 'Sanitation container overflow'];
-    } else if (text.includes('drain') || text.includes('sewer') || text.includes('waterlog') || text.includes('overflow') || text.includes('flood')) {
-      resolvedCategory = 'drainage';
-      department = 'Drainage & Storm';
-      visualFeatures = ['Waterlogged street drain', 'Standing effluent', 'Stormwater channel blockage'];
-    } else if (text.includes('street light') || text.includes('streetlight') || text.includes('lamp') || text.includes('pole') || text.includes('dark')) {
-      resolvedCategory = 'streetlight';
-      department = 'Electrical';
-      visualFeatures = ['Street illumination outage', 'Electrical fixture defect'];
-    } else if (text.includes('leak') || text.includes('pipeline') || text.includes('water supply') || text.includes('burst')) {
-      resolvedCategory = 'water_leak';
-      department = 'Water Supply';
-      visualFeatures = ['Potable waterline rupture', 'Surface water discharge'];
-    }
-
-    if (text.includes('dangerous') || text.includes('accident') || text.includes('hospital') || text.includes('school') || text.includes('deep')) {
-      severity = 'critical';
-      urgency = 'immediate';
-      visualHazardScore = 90;
-    } else if (text.includes('busy') || text.includes('highway') || text.includes('major') || text.includes('large')) {
-      severity = 'high';
-      urgency = 'within_24h';
-      visualHazardScore = 78;
-    } else if (text.includes('small') || text.includes('minor')) {
-      severity = 'low';
-      urgency = 'within_3d';
-      visualHazardScore = 40;
-    }
-
-    const parsed = {
-      defectDetected: true,
-      category: resolvedCategory,
-      severity,
-      urgency,
-      department,
-      confidence: 0.91,
-      visualFeatures,
-      visualHazardScore,
-      explanation: `Municipal AI verified ${severity} ${resolvedCategory.replace('_', ' ')} civic defect at ${address || 'geotagged coordinates'}. Dispatched to ${department} Department with ${urgency.replace('_', ' ')} action priority.`
-    };
-
-    return this.computePriorityAndFactors(parsed, address, coordinates, 'smart_heuristic_engine');
+    // Offline / fallback processing using deterministic vernacular lexical matching
+    return this.fallbackVoiceProcessing(trimmed);
   }
 }
 

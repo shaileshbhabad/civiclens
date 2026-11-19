@@ -15,18 +15,18 @@ const incidentSchema = new mongoose.Schema(
     },
     severity: {
       type: String,
-      enum: ['critical', 'high', 'medium', 'low'],
-      default: 'medium',
+      enum: ['critical', 'high', 'medium', 'low', null],
+      default: null,
       index: true
     },
     urgency: {
       type: String,
-      enum: ['immediate', 'within_24h', 'within_3d', 'routine'],
-      default: 'within_24h'
+      enum: ['immediate', 'within_24h', 'within_3d', 'routine', null],
+      default: null
     },
     priorityScore: {
       type: Number,
-      default: 50,
+      default: null,
       index: -1 // Sorted high to low
     },
     visualFeatures: {
@@ -42,12 +42,41 @@ const incidentSchema = new mongoose.Schema(
       default: ''
     },
     priorityFactors: {
-      severityWeight: { type: Number, default: 25 },
-      locationWeight: { type: Number, default: 20 },
-      frequencyWeight: { type: Number, default: 20 },
-      impactWeight: { type: Number, default: 15 },
-      historyWeight: { type: Number, default: 10 }
+      type: mongoose.Schema.Types.Mixed,
+      default: null
     },
+    // Phase 2C Severity & Priority Synthesis
+    physicalSeverity: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    operationalPriority: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    hazardModel: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    // Phase 2E Duplicate Candidate Links
+    linkedComplaints: [
+      {
+        complaintId: { type: mongoose.Schema.Types.ObjectId, ref: 'Complaint' },
+        matchedAt: { type: Date, default: Date.now },
+        matchStatus: { type: String, default: 'DISTINCT_INCIDENT' },
+        score: { type: Number, default: null }
+      }
+    ],
+    // Community Endorsement (+1 Me Too) Audit Trail without ticket merging
+    communityEndorsements: [
+      {
+        endorsedAt: { type: Date, default: Date.now },
+        source: { type: String, default: 'web_citizen' },
+        clientIpHash: { type: String, default: null },
+        trackingId: { type: String, default: null },
+        notes: { type: String, default: '' }
+      }
+    ],
     location: {
       type: {
         type: String,
@@ -85,6 +114,14 @@ const incidentSchema = new mongoose.Schema(
       type: String,
       required: true,
       index: true
+    },
+    candidateDepartment: {
+      type: String,
+      default: 'Central Triage Desk'
+    },
+    routingStatus: {
+      type: String,
+      default: 'UNVERIFIED_DEFAULT'
     },
     assignedTo: {
       name: { type: String, default: '' },

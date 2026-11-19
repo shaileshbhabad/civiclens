@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken';
 import { User } from '../models/User.js';
+import { getValidatedJwtSecret } from '../config/jwt.js';
 
 /**
  * Authentic Database Login: Strictly for single Admin (Shailesh Bhabad)
@@ -15,33 +16,41 @@ export const login = async (req, res) => {
     const input = (email || '').trim();
     const inputLower = input.toLowerCase();
 
-    // Query database strictly for the single authorized admin
-    const adminUser = await User.findOne({
-      role: 'admin',
+    // Query database for admin or authority officer
+    const user = await User.findOne({
+      role: { $in: ['admin', 'authority'] },
       $or: [
         { email: inputLower },
         { name: new RegExp(`^${input}$`, 'i') }
       ]
     });
 
-    if (!adminUser) {
+    if (!user) {
       return res.status(401).json({
-        error: 'Access denied: Only the designated system administrator (Shailesh Bhabad) has login access.'
+        error: 'Access denied: User account not found. Please verify your municipal credentials.'
+      });
+    }
+
+    // Active-Account Verification: Block deactivated officers immediately at login
+    if (user.isActive === false) {
+      return res.status(403).json({
+        error: 'Account is deactivated. Access revoked. Please contact the administrator.'
       });
     }
 
     // Verify password against hashed password stored in the database
-    const isMatch = await adminUser.comparePassword(password);
+    const isMatch = await user.comparePassword(password);
     if (!isMatch) {
       return res.status(401).json({
-        error: 'Invalid administrator password. Please check and try again.'
+        error: 'Invalid password. Please check and try again.'
       });
     }
 
-    // Issue JWT token
+    // Issue JWT token with strictly validated environment secret
+    const jwtSecret = getValidatedJwtSecret();
     const token = jwt.sign(
-      { id: adminUser._id, role: adminUser.role, email: adminUser.email },
-      process.env.JWT_SECRET || 'civiclens_secret',
+      { id: user._id, role: user.role, email: user.email, name: user.name, department: user.department },
+      jwtSecret,
       { expiresIn: '7d' }
     );
 
@@ -49,12 +58,12 @@ export const login = async (req, res) => {
       success: true,
       token,
       user: {
-        id: adminUser._id,
-        name: adminUser.name,
-        email: adminUser.email,
-        role: adminUser.role,
-        department: adminUser.department,
-        zone: adminUser.zone
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        department: user.department,
+        zone: user.zone
       }
     });
   } catch (error) {

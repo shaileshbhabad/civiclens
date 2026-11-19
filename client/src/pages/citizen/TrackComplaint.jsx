@@ -44,7 +44,11 @@ import {
   getStatusLabel,
   getSeverityColor,
   getUrgencyColor,
-  getCategoryLabel
+  getCategoryLabel,
+  isLegacyRecord,
+  hasPhase2CProvenance,
+  getAssessmentType,
+  getAssessmentTypeLabel
 } from '../../utils/helpers';
 
 const TIMELINE_STEPS = [
@@ -411,9 +415,9 @@ const TrackComplaint = () => {
 
   const currentStep = complaint ? getStepIndex(complaint.status) : 0;
   const isPastSubmitted = complaint && complaint.status && complaint.status.toLowerCase() !== 'submitted';
-  const confidencePercent = complaint?.ai_analysis?.confidence
+  const confidencePercent = complaint?.ai_analysis?.confidence != null
     ? Math.round(complaint.ai_analysis.confidence * 100)
-    : 94;
+    : null;
 
   return (
     <div className="min-h-[85vh] bg-slate-50 dark:bg-[#0b1322] py-10 px-4 sm:px-6 lg:px-8 text-slate-900 dark:text-slate-100 transition-colors duration-150">
@@ -701,7 +705,16 @@ const TrackComplaint = () => {
                   {getStatusLabel(complaint.status)}
                 </span>
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Municipal Priority: <strong className="text-slate-800 dark:text-slate-200 font-bold">{complaint.incidentId?.priorityScore || complaint.ai_analysis?.priorityScore || 85}/100</strong>
+                  Municipal Priority: <strong className="text-slate-800 dark:text-slate-200 font-bold">
+                    {(complaint.incidentId?.priorityScore != null ? complaint.incidentId.priorityScore : (complaint.ai_analysis?.priorityScore != null ? complaint.ai_analysis.priorityScore : null)) != null
+                      ? `${complaint.incidentId?.priorityScore != null ? complaint.incidentId.priorityScore : complaint.ai_analysis?.priorityScore}/100`
+                      : 'Pending assessment'}
+                  </strong>
+                  {isLegacyRecord(complaint) && (complaint.incidentId?.priorityScore != null || complaint.ai_analysis?.priorityScore != null) && (
+                    <span className="ml-1.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                      {language === 'mr' ? 'लेगसी अंदाज' : 'Legacy Estimate'}
+                    </span>
+                  )}
                 </span>
               </div>
             </div>
@@ -908,11 +921,13 @@ const TrackComplaint = () => {
                       {complaint.ai_analysis?.localModel && (
                         <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 flex items-center gap-1">
                           <Cpu className="w-3 h-3" />
-                          <span>MobileNetV3 ({Math.round((complaint.ai_analysis.localModel.confidence || 0.9) * 100)}%)</span>
+                          <span>MobileNetV3 {complaint.ai_analysis.localModel.confidence != null ? `(${Math.round(complaint.ai_analysis.localModel.confidence * 100)}%)` : '(Unassessed)'}</span>
                         </span>
                       )}
                       <span className="text-xs font-semibold px-2.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300">
-                        Automated Verification
+                        {complaint.ai_analysis?.isJurisdictionVerified && complaint.ai_analysis?.decisionState === 'CONFIRMED'
+                          ? 'Automated Verification'
+                          : 'Preliminary Triage'}
                       </span>
                     </div>
                   </div>
@@ -929,25 +944,63 @@ const TrackComplaint = () => {
 
                     {/* Severity */}
                     <div className="bg-white dark:bg-slate-900 p-3.5 rounded-lg border border-slate-200 dark:border-slate-700 shadow-2xs">
-                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400 block mb-1">Assessed Severity</span>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Assessed Severity</span>
+                        {(() => {
+                          const assessmentType = getAssessmentType(complaint);
+                          if (assessmentType === 'LEGACY_ESTIMATE') {
+                            return (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                                {language === 'mr' ? 'लेगसी अंदाज' : 'Legacy Estimate'}
+                              </span>
+                            );
+                          }
+                          if (assessmentType === 'FIELD_VERIFIED') {
+                            return (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                                {language === 'mr' ? 'फील्ड पडताळणी' : 'Field-Verified'}
+                              </span>
+                            );
+                          }
+                          if (assessmentType === 'AI_SUPPORTED_ESTIMATE') {
+                            return (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20" title="Uncalibrated AI visual observation">
+                                {language === 'mr' ? 'एआय अंदाज' : 'AI Estimate'}
+                              </span>
+                            );
+                          }
+                          return null;
+                        })()}
+                      </div>
                       <span
                         className={`inline-flex items-center px-2.5 py-1 rounded text-xs font-semibold border ${getSeverityColor(
-                          complaint.ai_analysis?.severity || complaint.severity || 'medium'
+                          complaint.ai_analysis?.severity || complaint.severity
                         )}`}
                       >
-                        {(complaint.ai_analysis?.severity || complaint.severity || 'Medium').toUpperCase()}
+                        {(complaint.ai_analysis?.severity || complaint.severity)
+                          ? (complaint.ai_analysis?.severity || complaint.severity).toUpperCase()
+                          : 'Not assessed'}
                       </span>
                     </div>
 
                     {/* Urgency */}
                     <div className="bg-white dark:bg-slate-900 p-3.5 rounded-lg border border-slate-200 dark:border-slate-700 shadow-2xs">
-                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400 block mb-1">Action Urgency</span>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Action Urgency</span>
+                        {isLegacyRecord(complaint) && (complaint.ai_analysis?.urgency || complaint.urgency) && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                            {language === 'mr' ? 'लेगसी अंदाज' : 'Legacy Estimate'}
+                          </span>
+                        )}
+                      </div>
                       <span
                         className={`inline-flex items-center px-2.5 py-1 rounded text-xs font-semibold border ${getUrgencyColor(
-                          complaint.ai_analysis?.urgency || complaint.urgency || 'within_24h'
+                          complaint.ai_analysis?.urgency || complaint.urgency
                         )}`}
                       >
-                        {(complaint.ai_analysis?.urgency || complaint.urgency || 'within_24h').replace('_', ' ').toUpperCase()}
+                        {(complaint.ai_analysis?.urgency || complaint.urgency)
+                          ? (complaint.ai_analysis?.urgency || complaint.urgency).replace('_', ' ').toUpperCase()
+                          : 'Awaiting assessment'}
                       </span>
                     </div>
                   </div>
@@ -955,9 +1008,14 @@ const TrackComplaint = () => {
                   {/* Visual Features Identified by Vision AI */}
                   {complaint.ai_analysis?.visualFeatures && complaint.ai_analysis.visualFeatures.length > 0 && (
                     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-3.5 mb-4 shadow-2xs">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200 mb-2">
-                        <Eye className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                        <span>{language === 'mr' ? 'एआय व्हिजन द्वारे शोधलेली प्रत्यक्ष लक्षणे:' : 'Physical Defect Features Identified by Vision AI:'}</span>
+                      <div className="flex items-center justify-between mb-2">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200">
+                          <Eye className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                          <span>{language === 'mr' ? 'एआय व्हिजन द्वारे शोधलेली प्रत्यक्ष लक्षणे:' : 'Physical Defect Features Identified by Vision AI:'}</span>
+                        </div>
+                        <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500">
+                          {language === 'mr' ? '(गुणात्मक दृश्य अंदाज)' : '(Qualitative Visual Estimate)'}
+                        </span>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {complaint.ai_analysis.visualFeatures.map((feat, idx) => (
@@ -982,42 +1040,83 @@ const TrackComplaint = () => {
                   )}
 
                   {/* Transparent 5-Factor Priority Scoring Breakdown */}
-                  {complaint.ai_analysis?.priorityFactors && (
-                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4 mb-4 shadow-2xs space-y-2.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                          <Sliders className="w-3.5 h-3.5 text-[#0f2b5c] dark:text-blue-400" />
-                          <span>{language === 'mr' ? 'पारदर्शक प्राधान्यक्रम गुण विश्लेषण' : 'Transparent Municipal Priority Breakdown'}</span>
-                        </span>
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4 mb-4 shadow-2xs space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <Sliders className="w-3.5 h-3.5 text-[#0f2b5c] dark:text-blue-400" />
+                        <span>{language === 'mr' ? 'पारदर्शक प्राधान्यक्रम गुण विश्लेषण' : 'Transparent Municipal Priority Breakdown'}</span>
+                        {isLegacyRecord(complaint) && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                            {language === 'mr' ? 'लेगसी अंदाज' : 'Legacy Estimate'}
+                          </span>
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {isLegacyRecord(complaint) && (complaint.incidentId?.priorityScore != null || complaint.ai_analysis?.priorityScore != null) && (
+                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                            {language === 'mr' ? 'लेगसी अंदाज' : 'Legacy Estimate'}
+                          </span>
+                        )}
                         <span className="font-mono font-bold text-sm text-[#0f2b5c] dark:text-blue-400">
-                          {complaint.incidentId?.priorityScore || complaint.ai_analysis?.priorityScore || 75}/100
+                          {(complaint.incidentId?.priorityScore != null ? complaint.incidentId.priorityScore : (complaint.ai_analysis?.priorityScore != null ? complaint.ai_analysis.priorityScore : null)) != null
+                            ? `${complaint.incidentId?.priorityScore != null ? complaint.incidentId.priorityScore : complaint.ai_analysis?.priorityScore}/100`
+                            : (language === 'mr' ? 'मूल्यांकन प्रलंबित' : 'Pending assessment')}
                         </span>
                       </div>
+                    </div>
 
+                    {complaint.ai_analysis?.priorityFactors ? (
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 text-center text-[11px]">
                         <div className="p-2 rounded bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                           <span className="text-slate-500 block text-[10px] uppercase font-bold">Severity</span>
-                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">{complaint.ai_analysis.priorityFactors.severityWeight || 25}/35</span>
+                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">
+                            {complaint.ai_analysis.priorityFactors.severityWeight != null ? `${complaint.ai_analysis.priorityFactors.severityWeight}/35` : 'Unavailable'}
+                          </span>
                         </div>
                         <div className="p-2 rounded bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                           <span className="text-slate-500 block text-[10px] uppercase font-bold">Locality Risk</span>
-                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">{complaint.ai_analysis.priorityFactors.locationWeight || 20}/25</span>
+                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">
+                            {complaint.ai_analysis.priorityFactors.locationWeight != null ? `${complaint.ai_analysis.priorityFactors.locationWeight}/25` : 'Unavailable'}
+                          </span>
                         </div>
                         <div className="p-2 rounded bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                           <span className="text-slate-500 block text-[10px] uppercase font-bold">Upvotes / Vol</span>
-                          <span className="font-bold text-emerald-600 dark:text-emerald-400 font-mono text-xs">{complaint.incidentId?.priorityFactors?.frequencyWeight || complaint.ai_analysis.priorityFactors.frequencyWeight || 12}/25</span>
+                          <span className="font-bold text-emerald-600 dark:text-emerald-400 font-mono text-xs">
+                            {(complaint.incidentId?.priorityFactors?.frequencyWeight != null ? complaint.incidentId.priorityFactors.frequencyWeight : complaint.ai_analysis.priorityFactors.frequencyWeight) != null
+                              ? `${complaint.incidentId?.priorityFactors?.frequencyWeight ?? complaint.ai_analysis.priorityFactors.frequencyWeight}/25`
+                              : 'Unavailable'}
+                          </span>
                         </div>
                         <div className="p-2 rounded bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                           <span className="text-slate-500 block text-[10px] uppercase font-bold">Traffic Route</span>
-                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">{complaint.ai_analysis.priorityFactors.impactWeight || 5}/10</span>
+                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">
+                            {complaint.ai_analysis.priorityFactors.impactWeight != null ? `${complaint.ai_analysis.priorityFactors.impactWeight}/10` : 'Unavailable'}
+                          </span>
                         </div>
                         <div className="p-2 rounded bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                           <span className="text-slate-500 block text-[10px] uppercase font-bold">History</span>
-                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">{complaint.ai_analysis.priorityFactors.historyWeight || 3}/5</span>
+                          <span className="font-bold text-slate-900 dark:text-white font-mono text-xs">
+                            {complaint.ai_analysis.priorityFactors.historyWeight != null ? `${complaint.ai_analysis.priorityFactors.historyWeight}/5` : 'Unavailable'}
+                          </span>
                         </div>
                       </div>
-                    </div>
-                  )}
+                    ) : (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 italic py-1">
+                        {language === 'mr' ? 'प्राधान्य घटक अनुपलब्ध' : 'Priority factors unavailable'}
+                      </p>
+                    )}
+
+                    {isLegacyRecord(complaint) && (
+                      <div className="p-2.5 rounded bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/40 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span>
+                          {language === 'mr'
+                            ? 'ऐतिहासिक अंदाज: हे गुण व घटक फेज २ सी ऑपरेशनल प्राधान्य करार v२.३.४ पूर्वीचे आहेत आणि अपुष्ट मॉडेल स्रोत दर्शवतात.'
+                            : 'Historical Estimate: These scores and factors were recorded prior to Phase 2C Operational Priority Contract v2.3.4 (Unverified Provenance).'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
 
                   {/* Confidence Progress */}
                   <div className="bg-white dark:bg-slate-900 p-4 rounded-lg border border-slate-200 dark:border-slate-700 mb-4 shadow-2xs">
@@ -1027,15 +1126,21 @@ const TrackComplaint = () => {
                         AI Classifier Confidence
                       </span>
                       <span className="text-[#0f2b5c] dark:text-blue-400 font-bold font-mono">
-                        {confidencePercent}%
+                        {confidencePercent != null ? `${confidencePercent}%` : 'Not calibrated'}
                       </span>
                     </div>
-                    <div className="w-full bg-slate-100 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
-                      <div
-                        className="bg-[#0f2b5c] dark:bg-blue-500 h-full rounded-full transition-all duration-500"
-                        style={{ width: `${confidencePercent}%` }}
-                      />
-                    </div>
+                    {confidencePercent != null ? (
+                      <div className="w-full bg-slate-100 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                        <div
+                          className="bg-[#0f2b5c] dark:bg-blue-500 h-full rounded-full transition-all duration-500"
+                          style={{ width: `${confidencePercent}%` }}
+                        />
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500 italic">
+                        Raw model vision tokens uncalibrated against ground-truth validation set.
+                      </div>
+                    )}
                   </div>
 
                   {/* AI Explanation Text */}

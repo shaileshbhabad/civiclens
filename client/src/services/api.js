@@ -19,6 +19,30 @@ export const clearApiCache = () => {
   apiCache.clear();
 };
 
+export const getStoredCitizenSecret = (id) => {
+  if (!id || typeof window === 'undefined') return '';
+  try {
+    const raw = localStorage.getItem('civiclens_citizen_secrets');
+    if (!raw) return '';
+    const map = JSON.parse(raw);
+    return map[String(id).toUpperCase()] || '';
+  } catch {
+    return '';
+  }
+};
+
+export const saveStoredCitizenSecret = (id, secret) => {
+  if (!id || !secret || typeof window === 'undefined') return;
+  try {
+    const raw = localStorage.getItem('civiclens_citizen_secrets');
+    const map = raw ? JSON.parse(raw) : {};
+    map[String(id).toUpperCase()] = secret;
+    localStorage.setItem('civiclens_citizen_secrets', JSON.stringify(map));
+  } catch (err) {
+    console.warn('[API] Could not save citizen secret:', err.message);
+  }
+};
+
 // Helper to make fetch requests
 const request = async (endpoint, options = {}) => {
   const method = (options.method || 'GET').toUpperCase();
@@ -71,11 +95,19 @@ export const api = {
         body: JSON.stringify(formData)
       });
       if (res && res.complaint) {
+        const trackingId = res.trackingId || res.complaint.trackingId;
+        if (res.citizenSecret && trackingId) {
+          saveStoredCitizenSecret(trackingId, res.citizenSecret);
+          if (res.complaint._id) {
+            saveStoredCitizenSecret(res.complaint._id, res.citizenSecret);
+          }
+        }
         // Also keep local fallback synced
         complaintsState.unshift(res.complaint);
         return {
           success: true,
-          trackingId: res.trackingId || res.complaint.trackingId,
+          trackingId,
+          citizenSecret: res.citizenSecret || null,
           complaint: res.complaint
         };
       }
@@ -547,10 +579,22 @@ export const api = {
    * @returns {Promise<Object>}
    */
   processVoiceTranscript: async (transcript) => {
+    const trimmed = (transcript || '').trim();
+    if (!trimmed) {
+      return {
+        success: false,
+        status: 'INSUFFICIENT_EVIDENCE',
+        originalText: '',
+        translatedEnglish: '',
+        category: null,
+        confidence: null,
+        isClassified: false
+      };
+    }
     try {
       const res = await request('/complaints/voice-process', {
         method: 'POST',
-        body: JSON.stringify({ transcript })
+        body: JSON.stringify({ transcript: trimmed })
       });
       if (res && res.data) {
         return res.data;
@@ -559,9 +603,13 @@ export const api = {
       console.warn('[API] processVoiceTranscript fallback:', err.message);
     }
     return {
-      originalText: transcript,
-      translatedEnglish: transcript,
-      category: 'pothole'
+      success: false,
+      status: 'VOICE_SERVICE_UNAVAILABLE',
+      originalText: trimmed,
+      translatedEnglish: trimmed,
+      category: null,
+      confidence: null,
+      isClassified: false
     };
   },
 
@@ -585,9 +633,13 @@ export const api = {
    */
   reopenComplaint: async (id, data = {}) => {
     try {
+      const secret = data.citizenSecret || getStoredCitizenSecret(id);
+      const headers = secret ? { 'x-citizen-secret': secret } : {};
+      const payload = secret ? { ...data, citizenSecret: secret } : data;
       const res = await request(`/complaints/${encodeURIComponent(id)}/reopen`, {
         method: 'POST',
-        body: JSON.stringify(data)
+        headers,
+        body: JSON.stringify(payload)
       });
       if (res && res.complaint) {
         const idx = complaintsState.findIndex(
@@ -680,9 +732,13 @@ export const api = {
    */
   verifyComplaintResolution: async (id, data = {}) => {
     try {
+      const secret = data.citizenSecret || getStoredCitizenSecret(id);
+      const headers = secret ? { 'x-citizen-secret': secret } : {};
+      const payload = secret ? { ...data, citizenSecret: secret } : data;
       const res = await request(`/complaints/${encodeURIComponent(id)}/verify-resolution`, {
         method: 'POST',
-        body: JSON.stringify(data)
+        headers,
+        body: JSON.stringify(payload)
       });
       if (res && res.complaint) {
         const idx = complaintsState.findIndex(

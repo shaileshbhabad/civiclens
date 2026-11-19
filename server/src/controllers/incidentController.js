@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Incident } from '../models/Incident.js';
 import { Complaint } from '../models/Complaint.js';
 
@@ -88,6 +89,7 @@ export const updateIncidentStatus = async (req, res) => {
       incident.resolutionNotes = note || incident.resolutionNotes || 'Resolved by municipal work crew.';
       incident.resolvedAt = new Date();
       // Cascade resolution to all linked complaints instantly!
+      const autoCloseDeadline = new Date(Date.now() + 48 * 3600 * 1000);
       await Complaint.updateMany(
         complaintFilter,
         {
@@ -98,9 +100,11 @@ export const updateIncidentStatus = async (req, res) => {
             resolvedAt: new Date(),
             resolvedBy: {
               name: incident.assignedTo?.name || 'Shailesh Bhabad',
-              department: incident.department || 'Roads',
+              department: incident.department || 'Central Triage Desk',
               role: 'admin'
-            }
+            },
+            'resolutionAudit.autoCloseDeadline': autoCloseDeadline,
+            'resolutionAudit.citizenConfirmationStatus': 'PENDING_CITIZEN_CONFIRMATION'
           }
         }
       );
@@ -180,6 +184,16 @@ export const updateIncidentStatus = async (req, res) => {
 export const upvoteIncident = async (req, res) => {
   try {
     const { id } = req.params;
+    const clientIp = req.ip || req.connection?.remoteAddress || '127.0.0.1';
+    const clientIpHash = crypto.createHash('sha256').update(String(clientIp)).digest('hex').substring(0, 16);
+    const endorsementEntry = {
+      endorsedAt: new Date(),
+      source: req.body?.source || 'web_citizen_endorsement',
+      clientIpHash,
+      trackingId: id,
+      notes: req.body?.notes || '+1 Me Too community confirmation'
+    };
+
     let incident = null;
     if (/^[0-9a-fA-F]{24}$/.test(id)) {
       incident = await Incident.findById(id);
@@ -196,6 +210,13 @@ export const upvoteIncident = async (req, res) => {
         incident = await Incident.findById(complaint.incidentId);
       } else if (complaint) {
         complaint.mergedReportsCount = (complaint.mergedReportsCount || 1) + 1;
+        if (!complaint.communityEndorsements) complaint.communityEndorsements = [];
+        complaint.communityEndorsements.push({
+          endorsedAt: endorsementEntry.endorsedAt,
+          source: endorsementEntry.source,
+          clientIpHash: endorsementEntry.clientIpHash,
+          notes: endorsementEntry.notes
+        });
         await complaint.save();
         return res.json({
           success: true,
@@ -210,6 +231,9 @@ export const upvoteIncident = async (req, res) => {
     }
 
     incident.reportCount = (incident.reportCount || 1) + 1;
+    if (!incident.communityEndorsements) incident.communityEndorsements = [];
+    incident.communityEndorsements.push(endorsementEntry);
+
     const count = incident.reportCount;
     const freqWeight = count >= 6 ? 25 : count >= 4 ? 20 : count >= 2 ? 16 : 12;
     const factors = incident.priorityFactors || {
@@ -229,7 +253,10 @@ export const upvoteIncident = async (req, res) => {
 
     await Complaint.updateMany(
       { incidentId: incident._id },
-      { $set: { mergedReportsCount: incident.reportCount } }
+      {
+        $set: { mergedReportsCount: incident.reportCount },
+        $push: { communityEndorsements: endorsementEntry }
+      }
     );
 
     return res.json({
