@@ -1,11 +1,7 @@
 ---
 description: Deployment, hosting environment, CI/CD, and infrastructure rules for CivicLens
-globs:
-  - ".github/**"
-  - "vercel.json"
-  - "render.yaml"
-  - "client/vite.config.js"
-  - "server/src/index.js"
+trigger: glob
+globs: "**/.github/**, **/vercel.json, **/render.yaml, **/client/vite.config.js, **/server/src/index.js"
 ---
 
 # CivicLens Deployment & DevOps Rules

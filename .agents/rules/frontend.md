@@ -1,7 +1,7 @@
 ---
 description: Frontend engineering rules, component architecture, Leaflet map handling, and React performance for CivicLens
-globs:
-  - "client/**"
+trigger: glob
+globs: "**/client/**"
 ---
 
 # CivicLens Frontend Engineering Rules

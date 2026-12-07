@@ -1,8 +1,7 @@
 ---
 description: Application security, credential protection, input sanitization, and access control rules for CivicLens
-globs:
-  - "server/**"
-  - "client/**"
+trigger: glob
+globs: "**/server/**, **/client/**"
 ---
 
 # CivicLens Security & Hardening Rules

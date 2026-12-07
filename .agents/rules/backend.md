@@ -1,7 +1,7 @@
 ---
 description: Backend engineering rules, Express API contracts, middleware, and request handling for CivicLens
-globs:
-  - "server/**"
+trigger: glob
+globs: "**/server/**"
 ---
 
 # CivicLens Backend Engineering Rules

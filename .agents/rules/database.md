@@ -1,9 +1,7 @@
 ---
 description: MongoDB Atlas, Mongoose schema, indexing, and geospatial query rules for CivicLens
-globs:
-  - "server/src/models/**"
-  - "server/src/config/db.js"
-  - "server/src/controllers/**"
+trigger: glob
+globs: "**/server/src/models/**, **/server/src/config/db.js, **/server/src/controllers/**"
 ---
 
 # CivicLens Database & Query Engineering Rules
